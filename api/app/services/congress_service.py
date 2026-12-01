@@ -4,6 +4,20 @@ from datetime import datetime
 import pandas as pd
 import json
 
+
+def _format_member(item: dict, title: str) -> str:
+    # FMP's current stable senate-latest/house-latest endpoints return
+    # firstName/lastName (confirmed live - no "senator"/"representative" key
+    # exists in either response anymore), not the field names this used to
+    # read, which always fell through to "Unknown". "office" repeats the
+    # full name as a single string, used only if firstName/lastName are
+    # both missing.
+    first = (item.get("firstName") or "").strip()
+    last = (item.get("lastName") or "").strip()
+    full_name = f"{first} {last}".strip() or (item.get("office") or "").strip()
+    return f"{title} {full_name}" if full_name else "Unknown"
+
+
 class CongressService:
     def __init__(self):
         self.api_key = os.environ.get("FMP_API_KEY")
@@ -27,7 +41,7 @@ class CongressService:
                 for item in data:
                     trades.append({
                         "chamber": "Senate",
-                        "representative": item.get("senator", item.get("representative", "Unknown")),
+                        "representative": _format_member(item, "Sen."),
                         "transaction_date": item.get("transactionDate"),
                         "disclosure_date": item.get("disclosureDate"),
                         "ticker": item.get("symbol"),
@@ -46,7 +60,7 @@ class CongressService:
                 for item in data:
                     trades.append({
                         "chamber": "House",
-                        "representative": item.get("representative", item.get("senator", "Unknown")),
+                        "representative": _format_member(item, "Rep."),
                         "transaction_date": item.get("transactionDate"),
                         "disclosure_date": item.get("disclosureDate"),
                         "ticker": item.get("symbol"),
