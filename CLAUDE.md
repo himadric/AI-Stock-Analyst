@@ -56,6 +56,7 @@ There is no automated test suite for most of the app — check your changes by r
 | `api/.env` | `ANTHROPIC_API_KEY` | The chat widget's agent (`POST /api/agent/chat`) and `generate_watchlist_report.py`'s batch job. Separate from `GEMINI_API_KEY` — see "Conversational analyst agent" below |
 | `api/.env` | `PINECONE_API_KEY` | `FilingSearchService` — the agent's `search_filings` tool and the SEC Filings upload button. Run `api/utils/create_pinecone_index.py` once first |
 | `api/.env` | `FRED_API_KEY` | Live GDP/unemployment/CPI/Fed-rate data on `/macro` (`FinanceService.get_economic_data`). Optional — falls back to a hardcoded 2024 snapshot if unset |
+| `api/.env` | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | `GraphService` — the agent's `get_ticker_relationships` tool, and `scripts/sync_ontology_graph.py`, which fills the graph daily. Optional — the tool returns an "unavailable" note without them |
 | `.env.local` (Next) | `NEXT_PUBLIC_ENABLE_INJECTION_LAB` | Feature flag for `/injection-lab` (optional, defaults to enabled). `"false"` hides its sidebar link and bounces direct navigation to `/`. **Keep in sync with `ENABLE_INJECTION_LAB` below** — the two sides aren't read from one shared value. |
 | `api/.env` | `ENABLE_INJECTION_LAB` | Same flag, backend side (optional, defaults to enabled). `"false"` makes `POST /agent/injection_demo` return 404 instead of running. |
 | `api/.env` | `WATCHLIST_REPORT_POLL_INTERVAL_SECONDS`, `WATCHLIST_REPORT_MAX_WAIT_SECONDS` | `generate_watchlist_report.py`'s batch-polling cadence (optional, default 30s / ~55min — the live workflow sets the interval to 600s/10min). `retrieve()` is a free metadata call, so this is a logging-granularity choice, not a cost one. |
@@ -97,11 +98,13 @@ api/
   app/api/portfolio.py         demo portfolio CRUD + the position-aware trade-proposal endpoints multi_agent.py's coordinator writes through
   app/services/filing_search_service.py   RAG over SEC filings (chunk, Pinecone upsert/search; see search_filings tool)
   app/services/smart_money_service.py     cross-references Congress/13F/sector data; see find_smart_money_convergence + get_investment_verdict tools
+  app/services/graph_service.py           Neo4j relationship graph (Company/Sector/CongressMember/Institution); see get_ticker_relationships tool
   app/services/chat_session_service.py    persists chat sessions to Mongo (one growing doc per session, main chat only); see agent.py's /chat, /sessions routes
   utils/create_pinecone_index.py          one-time setup: creates the "sec-filings" Pinecone index
   utils/ingest_filings.py                 CLI to pre-populate a ticker's filings into Pinecone ahead of time
   app/data/*.json             static data (S&P index constituents, UEI map)
   scripts/update_*.py         batch jobs that write Mongo snapshots
+  scripts/sync_ontology_graph.py   daily batch job that syncs Congress/13F/sector data into the Neo4j graph
   utils/                      more batch jobs + one-off tools
 .github/workflows/update_*.yml  cron schedules for the batch jobs
 ```

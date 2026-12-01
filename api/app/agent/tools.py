@@ -32,6 +32,7 @@ from app.services.congress_service import CongressService
 from app.services.simulation import SimulationService
 from app.services.filing_search_service import FilingSearchService
 from app.services.smart_money_service import SmartMoneyService
+from app.services.graph_service import GraphService
 from app.agent import mcp_client
 from app.agent import skills
 from app.db import db
@@ -44,6 +45,7 @@ congress_service = CongressService()
 simulation_service = SimulationService()
 filing_search_service = FilingSearchService()
 smart_money_service = SmartMoneyService()
+graph_service = GraphService()
 
 
 def _cap_list(items, limit, label="items"):
@@ -225,6 +227,13 @@ def _get_investment_verdict(ticker: str):
     }
 
 
+def _get_ticker_relationships(ticker: str):
+    result = graph_service.get_relationships(ticker)
+    if not result:
+        return {"ticker": ticker.upper(), "note": "Relationship graph unavailable or has no data for this ticker."}
+    return result
+
+
 def _get_watchlist():
     return list(db.get_db().watchlist.find({}, {"_id": 0}))
 
@@ -269,6 +278,7 @@ TOOL_DISPATCH = {
     "search_filings": _search_filings,
     "find_smart_money_convergence": _find_smart_money_convergence,
     "get_investment_verdict": _get_investment_verdict,
+    "get_ticker_relationships": _get_ticker_relationships,
     "get_watchlist": _get_watchlist,
     "propose_watchlist_add": _propose_watchlist_add,
     "load_skill": _load_skill,
@@ -467,6 +477,22 @@ TOOLS = [
             "string of separate calls - whenever asked for an overall verdict, recommendation, or 'should I buy "
             "this' on one ticker. Deliberately excludes the DCF simulation (that's much slower); call "
             "run_dcf_simulation separately if a deeper intrinsic-value estimate is specifically wanted too."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"ticker": {"type": "string"}},
+            "required": ["ticker"],
+        },
+    },
+    {
+        "name": "get_ticker_relationships",
+        "description": (
+            "Fast, single-ticker lookup from a daily-synced relationship graph: the ticker's sector, which "
+            "Congress members traded it (buy/sell direction and transaction date), and which tracked "
+            "institutions (Vanguard, Munro Partners) moved it in their latest 13F. Use this for 'who has been "
+            "trading X' questions about one ticker. Unlike find_smart_money_convergence (a slow, market-wide "
+            "scan for tickers where several sources agree), this only looks at the one ticker you name and "
+            "returns quickly. Data is as of the last daily sync, not live."
         ),
         "input_schema": {
             "type": "object",
