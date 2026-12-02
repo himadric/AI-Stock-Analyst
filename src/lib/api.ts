@@ -460,11 +460,34 @@ export interface AgentChatMessage {
     content: string | AgentContentBlock[];
 }
 
+// get_ticker_relationships' graph view, turned into a small node/edge shape
+// loop.py's _relationships_to_graph_event() builds for display only - the
+// model still gets the tool's original JSON as its tool_result, unchanged.
+// Not persisted across sessions (see agent.py's _accumulate(), same as
+// watchlist_proposal/trade_proposal below): reopening a past session won't
+// show the graph again, only a fresh turn that calls the tool will.
+export interface RelationshipGraphNode {
+    id: string;
+    label: string;
+    type: "company" | "sector" | "congress" | "institution";
+    chamber?: string | null;
+    party?: string | null;
+}
+
+export interface RelationshipGraphEdge {
+    source: string;
+    target: string;
+    direction?: string | null;
+    date?: string | null;
+    label?: string;
+}
+
 export type AgentEvent =
     | { type: "text"; text: string }
     | { type: "tool_start"; tool: string; args: Record<string, unknown> }
     | { type: "tool_end"; tool: string }
     | { type: "watchlist_proposal"; ticker: string; reason: string }
+    | { type: "relationship_graph"; ticker: string; nodes: RelationshipGraphNode[]; edges: RelationshipGraphEdge[] }
     // From search_filings results specifically - see loop.py's
     // _search_filings_to_citable_blocks(). source is a sec.gov filing URL.
     | { type: "citation"; cited_text: string; source: string | null; title: string | null }

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { RelationshipGraph } from "@/components/dashboard/relationship-graph";
 import {
     addToWatchlist,
     streamAgentChat,
@@ -23,6 +24,8 @@ import {
     type AgentContentBlock,
     type ChatSessionSummary,
     type StoredChatMessage,
+    type RelationshipGraphEdge,
+    type RelationshipGraphNode,
 } from "@/lib/api";
 
 interface ToolCallEntry {
@@ -102,6 +105,12 @@ interface DisplayMessage {
     // for the vast majority of turns (most conversations never cross the
     // threshold).
     messagesCompacted?: number;
+    // From a get_ticker_relationships call this turn - see loop.py's
+    // _relationships_to_graph_event(). Undefined unless that tool was
+    // called and the graph had real data for the ticker; not persisted
+    // (see WatchlistProposal's comment on the same limitation), so a
+    // resumed session won't show this again for a past turn.
+    relationshipGraph?: { ticker: string; nodes: RelationshipGraphNode[]; edges: RelationshipGraphEdge[] };
 }
 
 interface WatchlistProposal {
@@ -341,6 +350,9 @@ export function AgentChat() {
                     });
                 } else if (event.type === "watchlist_proposal") {
                     setProposals((prev) => [...prev, { ticker: event.ticker, reason: event.reason, status: "pending" }]);
+                } else if (event.type === "relationship_graph") {
+                    updateLast((m) => ({ ...m, relationshipGraph: { ticker: event.ticker, nodes: event.nodes, edges: event.edges } }));
+                    scrollToBottom();
                 } else if (event.type === "context_compacted") {
                     updateLast((m) => ({ ...m, messagesCompacted: event.messages_summarized }));
                 } else if (event.type === "citation") {
@@ -842,6 +854,13 @@ export function AgentChat() {
                                             <Scissors className="h-3 w-3" />
                                             Summarized {m.messagesCompacted} earlier messages to stay within context.
                                         </p>
+                                    )}
+                                    {m.relationshipGraph && (
+                                        <RelationshipGraph
+                                            ticker={m.relationshipGraph.ticker}
+                                            nodes={m.relationshipGraph.nodes}
+                                            edges={m.relationshipGraph.edges}
+                                        />
                                     )}
                                     {!m.streaming && m.citations && m.citations.length > 0 && (
                                         // Real source grounding (Anthropic's citations feature, via

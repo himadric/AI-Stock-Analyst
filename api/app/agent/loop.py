@@ -117,6 +117,76 @@ def _search_filings_to_citable_blocks(result_json: str):
     return blocks or result_json
 
 
+def _relationships_to_graph_event(result_text: str):
+    """
+    Turns get_ticker_relationships' dispatch() result (the same JSON string
+    the model gets as its tool_result) into a small {nodes, edges} graph for
+    the frontend to render visually (see relationship-graph.tsx) - a
+    presentation-only side event, layered on top of the normal tool_result
+    the same way propose_watchlist_add's watchlist_proposal event is. Returns
+    None (no event yielded) if the result can't be parsed, has no data (the
+    "note" key GraphService.get_relationships() returns when the graph is
+    unconfigured/empty), or was truncated by dispatch()'s 8,000-char cap
+    (that result has "truncated"/"partial_json" keys instead of real data) -
+    a bad or missing graph must never break the chat turn, just skip the demo
+    visual for it.
+    """
+    try:
+        data = json.loads(result_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("ticker") or "note" in data or "truncated" in data:
+        return None
+
+    ticker = data["ticker"]
+    company_id = f"company:{ticker}"
+    nodes = [{"id": company_id, "label": ticker, "type": "company"}]
+    edges = []
+    seen_nodes = {company_id}
+    seen_edges = set()
+
+    if data.get("sector"):
+        sector_id = f"sector:{data['sector']}"
+        nodes.append({"id": sector_id, "label": data["sector"], "type": "sector"})
+        edges.append({"source": sector_id, "target": company_id, "label": "sector"})
+        seen_nodes.add(sector_id)
+
+    # Both lists come back newest-first (see graph_service.py's ORDER BY), so
+    # keeping only the first edge per actor shows their most recent trade,
+    # not an arbitrary one, when the same actor traded this ticker more than
+    # once - capped at 15 each so a heavily-traded ticker still renders a
+    # readable graph, not a hairball.
+    for t in (data.get("congress_trades") or [])[:15]:
+        member = t.get("member") or "Unknown"
+        node_id = f"congress:{member}:{t.get('chamber') or ''}"
+        if node_id not in seen_nodes:
+            nodes.append({"id": node_id, "label": member, "type": "congress", "chamber": t.get("chamber"), "party": t.get("party")})
+            seen_nodes.add(node_id)
+        if node_id not in seen_edges:
+            edges.append({
+                "source": node_id, "target": company_id,
+                "direction": t.get("direction"), "date": t.get("transaction_date"),
+            })
+            seen_edges.add(node_id)
+
+    for t in (data.get("institution_trades") or [])[:15]:
+        institution = t.get("institution") or "Unknown"
+        node_id = f"institution:{institution}"
+        if node_id not in seen_nodes:
+            nodes.append({"id": node_id, "label": institution, "type": "institution"})
+            seen_nodes.add(node_id)
+        if node_id not in seen_edges:
+            edges.append({
+                "source": node_id, "target": company_id,
+                "direction": t.get("direction"), "date": t.get("report_date"),
+            })
+            seen_edges.add(node_id)
+
+    if len(nodes) <= 1:
+        return None
+    return {"type": "relationship_graph", "ticker": ticker, "nodes": nodes, "edges": edges}
+
+
 _SEARCH_HIT_RE = re.compile(r"^\d+\.\s+(.+?)\n\s*URL:\s+(\S+)\n\s*Summary:\s+(.+?)(?=\n\d+\.\s|\Z)", re.DOTALL | re.MULTILINE)
 
 
@@ -374,6 +444,11 @@ def run_agent_turn(messages: list[dict], reflect: bool = False):
                 ticker = (block.input or {}).get("ticker", "")
                 reason = (block.input or {}).get("reason", "")
                 yield {"type": "watchlist_proposal", "ticker": ticker.upper(), "reason": reason}
+
+            if block.name == "get_ticker_relationships":
+                graph_event = _relationships_to_graph_event(result_text)
+                if graph_event:
+                    yield graph_event
 
             if block.name == "search_filings":
                 tool_content = _search_filings_to_citable_blocks(result_text)
