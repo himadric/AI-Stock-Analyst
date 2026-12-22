@@ -338,7 +338,7 @@ sequenceDiagram
     L-->>B: parsed events, rendered as they arrive
 ```
 
-**Tool registry (`agent/tools.py`):** 31 static tools, one per existing service method (fundamentals, financials, history, ownership, forecasts, peers, Future Leader score, rankings, news, brand sentiment, Vanguard/Munro 13F, Congress trades, macro, sector performance, DCF simulation, SEC filings, watchlist read) plus one semantic-search tool (`search_filings`, §4.5), two cross-referencing/orchestration tools (`find_smart_money_convergence` and `get_investment_verdict`, below), one relationship-graph lookup (`get_ticker_relationships`, below), and two that aren't data fetches at all: `propose_watchlist_add` and `load_skill` (below). Large payloads (price history, trade lists, filing text, the DCF histogram) are trimmed in the tool wrapper before being handed to the model — not in the underlying service, which is untouched. See CLAUDE.md "Conversational analyst agent" for how to add one. On top of these, `loop.py` dynamically appends whatever an external MCP server currently exposes (below) — those aren't part of this static list at all.
+**Tool registry (`agent/tools.py`):** 32 static tools, one per existing service method (fundamentals, financials, history, ownership, forecasts, peers, Future Leader score, rankings, news, brand sentiment, Vanguard/Munro 13F, Congress trades, macro, sector performance, DCF simulation, SEC filings, watchlist read) plus one semantic-search tool (`search_filings`, §4.5), two cross-referencing/orchestration tools (`find_smart_money_convergence` and `get_investment_verdict`, below), one relationship-graph lookup (`get_ticker_relationships`, below), one filing-relationship search (`search_filing_relationships`, §4.5), and two that aren't data fetches at all: `propose_watchlist_add` and `load_skill` (below). Large payloads (price history, trade lists, filing text, the DCF histogram) are trimmed in the tool wrapper before being handed to the model — not in the underlying service, which is untouched. See CLAUDE.md "Conversational analyst agent" for how to add one. On top of these, `loop.py` dynamically appends whatever an external MCP server currently exposes (below) — those aren't part of this static list at all.
 
 **Smart-money convergence (`smart_money_service.py`):** `find_smart_money_convergence` cross-references three *existing, independently-fetched* signals — Congress trades, Vanguard's latest 13F, and Munro Partners' latest 13F — for tickers where at least 2 of the 3 agree on direction, then enriches each with its Future Leader score and its sector's current performance, so you can see whether the convergence is happening in a hot or cold sector. This logic lives in its own service, not inlined into `agent/tools.py` or bolted onto `FinanceService`, because it genuinely combines multiple services rather than wrapping one. One non-obvious piece: yfinance's sector names (`"Consumer Cyclical"`, `"Financial Services"`, …) don't match the SPDR/GICS names `get_sector_performance()` uses (`"Consumer Discret."`, `"Financials"`, …) — `YFINANCE_TO_SPDR_SECTOR` in that file cross-walks the two. Slow (~10s for a full scan), same tolerance band as `run_dcf_simulation`. `SmartMoneyService.get_ticker_signal(ticker)` is the cheap, single-ticker sibling of the same underlying three-source fetch (refactored into a shared `_build_signals()`/`_classify()` so the two don't duplicate logic) — used by `get_investment_verdict`, not exposed as its own tool.
 
@@ -453,7 +453,7 @@ When reflection runs, it runs **before** the groundedness check, and the two com
 
 ### 4.5 RAG over SEC filings
 
-`search_filings` (one of the 31 tools above) answers questions that need to search *across* a ticker's filings, rather than read one you already have a URL for (`get_filing_text`'s job) — "find mentions of margin pressure across everything ONON has filed."
+`search_filings` (one of the 32 tools above) answers questions that need to search *across* a ticker's filings, rather than read one you already have a URL for (`get_filing_text`'s job) — "find mentions of margin pressure across everything ONON has filed."
 
 ```
 search_filings(ticker, query)
@@ -492,6 +492,27 @@ ingest_ticker_filings(ticker, max_filings=2)    │
 This was verified against the installed SDK's actual types before building anything, the same discipline as the Pinecone/Gemini gotchas above - `anthropic/types/tool_result_block_param.py`'s `content` union includes `DocumentBlockParam` and `SearchResultBlockParam` directly, confirming citable blocks can live inside a `tool_result`, not just a top-level user message. Once a `search_result` block has `citations: {"enabled": true}`, Claude's response streams real `citations_delta` events the official SDK's streaming helper already surfaces as `event.type == "citation"` inside the same `for event in stream` loop `loop.py` already iterates - no new streaming mechanism needed, just one more `elif` branch. Each citation carries `cited_text` (the exact source excerpt), `source` (the filing URL), and `title` - forwarded as `{"type": "citation", ...}` SSE events and rendered in `agent-chat.tsx` as a "Sources" list under the finished answer, each entry a real link to the cited filing.
 
 Verified live, twice: a direct Python test against `run_agent_turn` asking about AAPL's margin pressure returned 13 real citations, each pointing at the exact same real SEC.gov URL for AAPL's 2026-07-31 10-Q, with `cited_text` excerpts matching specific claims in the final answer (gross margin figures, supply-constraint language, DMA/interoperability risk language); then confirmed end-to-end in the actual browser UI (Playwright, signed in) - a real "Sources (3)" list rendered under the answer with working links to the same filing. Falls back silently to the old plain-string behavior (no citations that turn, nothing broken) if the JSON can't be parsed or has no matches - citations are additive, never a new failure mode. Single-agent chat only for now; `multi_agent.py`'s filings persona still gets the plain-string result.
+
+**Filing relationship graph (GraphRAG).** Semantic search finds passages that sound like the question; it can't follow a link between companies. `search_filing_relationships` adds that, using the same filings and the same Neo4j graph as §4.4.
+
+```mermaid
+flowchart LR
+  F[Latest 10-K and later 10-Qs] --> C[1,200-character chunks] --> P[(Pinecone)]
+  F --> X[Claude extracts from 20,000-character sections]
+  X --> V[Checks: quote in filing, company named in quote]
+  V --> N[(Neo4j)]
+  Q[search_filing_relationships] --> P
+  Q --> N
+  P --> R[Joined on chunk id, ranked]
+  N --> R
+  R --> A[Cited passages]
+```
+
+- **Write side** (`scripts/sync_filing_graph.py`, `update_filing_graph.yml`, manual only, dry run by default). Per filing: index it in Pinecone, extract with `claude-haiku-5-5`, check, then replace that filing's edges in one transaction and mark it read with a `Filing` node. Read filings are skipped, so a re-run only costs something when there is a new one. If any section fails, nothing is stored and the next run retries.
+- **Graph shape.** `SUPPLIES` (supplier → customer), `COMPETES_WITH`, `PARTNERS_WITH`, `EXPOSED_TO_RISK`, one edge per supporting sentence, each with its quote, passage, link, date and Pinecone chunk id. Counterparts matched to the SEC ticker list share the existing `Company` nodes; the rest (Samsung, SK Hynix) are `NamedCompany` nodes. Risks are a fixed list of categories.
+- **Trust.** The filing is untrusted and so is the extraction. Code, not the prompt, enforces the four types, that the quote is in the filing, and that the other company is named in it. The stored quote is the filing's own text. No model-written prose is stored.
+- **Read side** (`FilingGraphService.search()`). Edges for the company (optionally one company further out) are grouped by passage and ranked by whether Pinecone also matched their chunk, plus word overlap. Up to two slots go to semantic-only passages, because a filing that withholds a name has no company link to find. Either store can be down and the other still answers.
+- **Limits.** Only tickers the script has been run for are covered (Nvidia first), and a passage gives only the filer's side of a relationship. `--dry-run` prints what would be stored; read it before the first real run for a new ticker.
 
 ### 4.6 Multi-agent stock research
 
@@ -656,6 +677,7 @@ Static reference data in the repo: `api/app/data/sp_indices.json`, `uei_mapping.
 | `update_senate.yml` | `15 2 * * *` | `api/scripts/update_senate_data.py` | `MONGO_URI`, `FMP_API_KEY` | 3.11 |
 | `update_snp_heatmap.yml` | `30 21 * * 1-5` | `api/scripts/update_snp_heatmap.py` | `MONGO_URI` | 3.9 |
 | `update_ontology_graph.yml` | `0 6 * * *` | `api/scripts/sync_ontology_graph.py` (writes Neo4j, not Mongo) | `MONGO_URI` (also as `MONGODB_URI`), `FMP_API_KEY`, `SEC_USER_AGENT`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | 3.11 |
+| `update_filing_graph.yml` | manual only | `api/scripts/sync_filing_graph.py` (writes Pinecone and Neo4j; dry run by default) | `ANTHROPIC_API_KEY`, `PINECONE_API_KEY`, `SEC_USER_AGENT`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | 3.11 |
 | `update_vanguard.yml` | `0 0 * * 0` | `api/scripts/update_vanguard_data.py` | `MONGO_URI` (passed as `MONGODB_URI`) | 3.11 |
 | `update_watchlist_report.yml` | `0 11 * * 1-5` | `api/scripts/generate_watchlist_report.py` | `MONGO_URI` (as `MONGODB_URI`), `ANTHROPIC_API_KEY` | 3.11 |
 

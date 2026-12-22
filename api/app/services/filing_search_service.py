@@ -47,12 +47,13 @@ class FilingSearchService:
         for i in range(0, len(items), batch_size):
             yield items[i:i + batch_size]
 
-    def ingest_filing(self, ticker: str, filing: dict) -> dict:
+    def ingest_filing(self, ticker: str, filing: dict, text: str | None = None) -> dict:
         """
         Ingests ONE filing (dict shaped like an item from SECService.get_filings,
         or the request body of POST /api/agent/ingest_filing: accessionNumber,
         form, filingDate, link). Used directly by the on-demand upload button,
-        and in a loop by ingest_ticker_filings() below.
+        and in a loop by ingest_ticker_filings() below. Pass `text` if the
+        filing has already been fetched.
         """
         if not self.index:
             return {"status": "error", "message": "Pinecone is not configured (missing PINECONE_API_KEY)"}
@@ -62,7 +63,7 @@ class FilingSearchService:
         if not link or not accession:
             return {"status": "error", "message": "filing needs at least accessionNumber and link"}
 
-        text = self.sec_service.get_filing_text(link)
+        text = text or self.sec_service.get_filing_text(link)
         if not text:
             return {"status": "error", "message": "Could not fetch filing text"}
 
@@ -135,27 +136,34 @@ class FilingSearchService:
             self.ingest_ticker_filings(ticker)
 
         try:
-            results = self.index.search(
-                namespace=ticker,
-                inputs={"text": query},
-                top_k=limit,
-                fields=["chunk_text", "form_type", "filed_date", "url"],
-            )
+            matches = self.search_chunks(ticker, query, limit)
         except Exception as e:
             return {"error": f"Pinecone search failed: {e}"}
-
-        hits = results["result"]["hits"]
         return {
             "ticker": ticker,
             "query": query,
-            "matches": [
-                {
-                    "score": hit["score"],
-                    "chunk_text": hit["fields"].get("chunk_text", ""),
-                    "form_type": hit["fields"].get("form_type", ""),
-                    "filed_date": hit["fields"].get("filed_date", ""),
-                    "url": hit["fields"].get("url", ""),
-                }
-                for hit in hits
-            ],
+            "matches": [{k: v for k, v in m.items() if k != "chunk_id"} for m in matches],
         }
+
+    def search_chunks(self, ticker: str, query: str, limit: int = 5) -> list[dict]:
+        """
+        The search itself, with each match's chunk_id, over what is already
+        indexed - it never ingests. Needs self.index; raises on a Pinecone error.
+        """
+        results = self.index.search(
+            namespace=ticker,
+            inputs={"text": query},
+            top_k=limit,
+            fields=["chunk_text", "form_type", "filed_date", "url"],
+        )
+        return [
+            {
+                "chunk_id": hit["id"],
+                "score": hit["score"],
+                "chunk_text": hit["fields"].get("chunk_text", ""),
+                "form_type": hit["fields"].get("form_type", ""),
+                "filed_date": hit["fields"].get("filed_date", ""),
+                "url": hit["fields"].get("url", ""),
+            }
+            for hit in results["result"]["hits"]
+        ]

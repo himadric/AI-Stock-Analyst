@@ -183,11 +183,11 @@ The app uses these services. All of them have a free tier.
 | [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) | Stores the watchlist, rankings, trackers and heatmap data | Yes | `MONGO_URI` |
 | [Google AI Studio](https://aistudio.google.com/apikey) | Gemini API key for all AI analysis features | Yes | `GEMINI_API_KEY` |
 | [Anthropic Console](https://console.anthropic.com/) | Claude API key for the Stock Analyst Assistant chat widget | For the chat widget; the rest of the app works without it | `ANTHROPIC_API_KEY` |
-| [Pinecone](https://app.pinecone.io/) | Vector index powering the chat agent's `search_filings` tool — semantic search across a ticker's SEC filings | No — only `search_filings` and the SEC Filings upload button need it; the rest of the app works without it | `PINECONE_API_KEY` |
+| [Pinecone](https://app.pinecone.io/) | Vector index powering the chat agent's `search_filings` and `search_filing_relationships` tools — semantic search across a ticker's SEC filings | No — only those tools and the SEC Filings upload button need it; the rest of the app works without it | `PINECONE_API_KEY` |
 | [Google Cloud Console](https://console.cloud.google.com/) | OAuth client for signing in with Google | Yes | `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET` |
 | [Financial Modeling Prep](https://site.financialmodelingprep.com/developer/docs) | US House and Senate trades | For the House, Senate and Congress trackers | `FMP_API_KEY` |
 | [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) | Adds YouTube reviews to brand sentiment | No. Brand sentiment uses news only without it | `YOUTUBE_API_KEY` |
-| [Neo4j AuraDB](https://neo4j.com/cloud/platform/aura-graph-database/) | Relationship graph powering the chat agent's `get_ticker_relationships` tool (sector, Congress and Vanguard/Munro trades per ticker), synced daily | No — only `get_ticker_relationships` needs it; it returns nothing without it | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
+| [Neo4j AuraDB](https://neo4j.com/cloud/platform/aura-graph-database/) | Relationship graph powering the chat agent's `get_ticker_relationships` tool (sector, Congress and Vanguard/Munro trades per ticker, synced daily) and `search_filing_relationships` tool (suppliers, competitors, partners and risks named in SEC filings, synced on demand) | No — only those tools need it; they return nothing without it | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
 | [FRED](https://fred.stlouisfed.org/docs/api/api_key.html) | Live GDP, unemployment, CPI, and Fed funds rate on the Macro page | No — a hardcoded 2024 snapshot is used without it | `FRED_API_KEY` |
 
 Yahoo Finance, SEC EDGAR and USAspending.gov don't need accounts.
@@ -284,13 +284,13 @@ Fill in **`api/.env`** (backend):
 |---|---|
 | `GEMINI_API_KEY` | Your Gemini API key |
 | `ANTHROPIC_API_KEY` | Your Anthropic API key (optional — only the chat widget needs it; everything else works without it) |
-| `PINECONE_API_KEY` | Your Pinecone API key (optional — powers the chat agent's `search_filings` tool; run `python api/utils/create_pinecone_index.py` once to create the index) |
+| `PINECONE_API_KEY` | Your Pinecone API key (optional — powers the chat agent's filing search tools; run `python api/utils/create_pinecone_index.py` once to create the index) |
 | `MONGO_URI` | Your MongoDB connection string (the same one) |
 | `SEC_USER_AGENT` | Your app name and email, for example `"AIAnalyst you@example.com"`. SEC.gov requires a contact email on every request |
 | `FMP_API_KEY` | Your Financial Modeling Prep key (optional) |
 | `YOUTUBE_API_KEY` | Your YouTube Data API key (optional) |
 | `FRED_API_KEY` | Your FRED API key (optional — powers live GDP/unemployment/CPI/Fed-rate data on the Macro page; a hardcoded 2024 snapshot is used without it) |
-| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Your Neo4j AuraDB connection details (optional — power the chat agent's `get_ticker_relationships` tool; the graph is filled by `python api/scripts/sync_ontology_graph.py`) |
+| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Your Neo4j AuraDB connection details (optional — power the chat agent's `get_ticker_relationships` and `search_filing_relationships` tools; the graph is filled by `python api/scripts/sync_ontology_graph.py` and, from SEC filings, `python api/scripts/sync_filing_graph.py`) |
 | `AUTH_SECRET` | **The same value as in `.env.local`.** The backend uses it to check that each request comes from a signed-in user |
 | `ALLOWED_USER_EMAIL` | The same email as in `.env.local` |
 

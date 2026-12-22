@@ -8,7 +8,18 @@ Edges: (Company)-[:IN_SECTOR]->(Sector),
 
 Populated daily by scripts/sync_ontology_graph.py from data the app already
 fetches; read by the agent's get_ticker_relationships tool. Every write is a
-MERGE on natural keys so re-running the sync is idempotent. Without the
+MERGE on natural keys so re-running the sync is idempotent.
+
+A second layer comes from SEC filings (scripts/sync_filing_graph.py, read by
+the agent's search_filing_relationships tool):
+Nodes: Company (shared with the above), NamedCompany (a company a filing names
+       that has no US ticker, keyed by normalised name), Risk (a fixed
+       category), Filing (one per filing read, so it isn't read twice).
+Edges: SUPPLIES (supplier -> customer), COMPETES_WITH, PARTNERS_WITH,
+       EXPOSED_TO_RISK. One edge per supporting sentence, and each carries its
+       quote, passage, filing link, date and Pinecone chunk id.
+
+Without the
 NEO4J_* env vars (or with the instance paused/unreachable) every public
 method returns an empty value instead of raising.
 """
@@ -89,6 +100,86 @@ RETURN i.name AS institution, i.cik AS cik, t.direction AS direction,
        t.report_date AS report_date, t.value_change AS value_change,
        t.shares_change AS shares_change
 ORDER BY t.report_date DESC
+"""
+
+# The only relationship types filings can add. Cypher can't take a type as a
+# parameter, so the queries below are built once from these constants - never
+# from a filing, a model or a user.
+FILING_EDGE_TYPES = {
+    "supplies": "SUPPLIES",
+    "competes_with": "COMPETES_WITH",
+    "partners_with": "PARTNERS_WITH",
+    "exposed_to_risk": "EXPOSED_TO_RISK",
+}
+_ANY_FILING_EDGE = "|".join(FILING_EDGE_TYPES.values())
+
+DELETE_FILING_EDGES = f"""
+MATCH ()-[r:{_ANY_FILING_EDGE}]->()
+WHERE r.accession = $accession AND r.filer = $ticker
+DELETE r
+"""
+
+UPSERT_FILING = """
+MERGE (f:Filing {accession: $accession})
+SET f.ticker = $ticker, f.form_type = $form_type, f.filed_date = $filed_date,
+    f.url = $url, f.extraction_version = $extraction_version
+"""
+
+READ_FILINGS = """
+MATCH (f:Filing)
+WHERE $ticker IS NULL OR f.ticker = $ticker
+RETURN f.ticker AS ticker, f.accession AS accession, f.extraction_version AS extraction_version
+"""
+
+_MERGE_OTHER_NODE = {
+    "Company": """MERGE (o:Company {ticker: row.ticker})
+SET o.name = coalesce(o.name, row.name),
+    o.aliases = [a IN coalesce(o.aliases, []) WHERE NOT a IN row.aliases] + row.aliases""",
+    "NamedCompany": """MERGE (o:NamedCompany {key: row.key})
+SET o.name = coalesce(o.name, row.name),
+    o.aliases = [a IN coalesce(o.aliases, []) WHERE NOT a IN row.aliases] + row.aliases""",
+    "Risk": "MERGE (o:Risk {category: row.risk})",
+}
+
+
+def _filing_edge_query(edge_type: str, other_label: str, from_filer: bool) -> str:
+    pattern = f"(c)-[r:{edge_type} {{evidence_id: row.evidence_id}}]->(o)"
+    if not from_filer:
+        pattern = f"(o)-[r:{edge_type} {{evidence_id: row.evidence_id}}]->(c)"
+    return f"""
+MERGE (c:Company {{ticker: $ticker}})
+WITH c
+UNWIND $rows AS row
+{_MERGE_OTHER_NODE[other_label]}
+MERGE {pattern}
+SET r += row.evidence
+"""
+
+
+# $ticker or $key may be null, which matches nothing.
+_FILING_EDGE_COLUMNS = """
+       coalesce(c.ticker, c.name) AS company, type(r) AS edge_type,
+       coalesce(startNode(r).ticker, startNode(r).name) AS source,
+       coalesce(endNode(r).ticker, endNode(r).name, endNode(r).category) AS target,
+       r.filer AS filer, r.accession AS accession, r.form_type AS form_type,
+       r.filed_date AS filed_date, r.url AS url, r.chunk_id AS chunk_id,
+       r.quote AS quote, r.passage AS passage
+ORDER BY filed_date DESC, chunk_id
+LIMIT $limit
+"""
+
+READ_FILING_EDGES = f"""
+MATCH (c:Company|NamedCompany)-[r:{_ANY_FILING_EDGE}]-()
+WHERE (c.ticker = $ticker OR c.key = $key OR $key IN c.aliases) AND type(r) IN $edge_types
+RETURN DISTINCT {_FILING_EDGE_COLUMNS}
+"""
+
+# One company further out. Only companies count as the middle step: every
+# filer shares the same few Risk nodes, so those would link everything.
+READ_INDIRECT_FILING_EDGES = f"""
+MATCH (c:Company|NamedCompany)-[:{_ANY_FILING_EDGE}]-(m:Company|NamedCompany)-[r:{_ANY_FILING_EDGE}]-(o)
+WHERE (c.ticker = $ticker OR c.key = $key OR $key IN c.aliases) AND o <> c AND type(r) IN $edge_types
+RETURN DISTINCT {_FILING_EDGE_COLUMNS}
 """
 
 
@@ -266,3 +357,89 @@ class GraphService:
         except Exception as e:
             print(f"GraphService: get_relationships({ticker}) failed: {type(e).__name__}: {e}")
             return {}
+
+    def get_filings_read(self, ticker: str | None = None) -> list[dict] | None:
+        """
+        Filings whose relationships are in the graph, as {ticker, accession,
+        extraction_version}. None (not []) if the graph can't be read, so the
+        sync never mistakes an outage for "nothing read yet".
+        """
+        try:
+            driver = self._get_driver()
+            if driver is None:
+                return None
+            records, _, _ = driver.execute_query(READ_FILINGS, {"ticker": ticker.upper() if ticker else None})
+            return [r.data() for r in records]
+        except Exception as e:
+            print(f"GraphService: get_filings_read({ticker}) failed: {type(e).__name__}: {e}")
+            return None
+
+    def replace_filing_relationships(
+        self, ticker: str, filing: dict, relationships: list[dict], extraction_version: int
+    ) -> bool:
+        """
+        Stores one filing's relationships (from FilingRelationshipExtractor),
+        replacing any stored earlier for that same filing. One transaction, so a
+        failure leaves the previous version in place. Returns True on success.
+        """
+        ticker = ticker.upper()
+        source = {
+            "accession": filing["accessionNumber"],
+            "form_type": filing.get("form") or "",
+            "filed_date": filing.get("filingDate") or "",
+            "url": filing["link"],
+        }
+        batches: dict[tuple, list[dict]] = {}
+        for r in relationships:
+            other_label = "Risk" if r["type"] == "exposed_to_risk" else "Company" if r["ticker"] else "NamedCompany"
+            from_filer = r["type"] != "supplies" or r["filer_is_supplier"]
+            batches.setdefault((FILING_EDGE_TYPES[r["type"]], other_label, from_filer), []).append({
+                **{k: r.get(k) for k in ("evidence_id", "ticker", "key", "name", "aliases", "risk")},
+                "evidence": {
+                    **source,
+                    "filer": ticker,
+                    "chunk_id": r["chunk_id"],
+                    "quote": r["quote"],
+                    "passage": r["passage"],
+                },
+            })
+
+        def write(tx):
+            tx.run(DELETE_FILING_EDGES, accession=source["accession"], ticker=ticker).consume()
+            for key, rows in batches.items():
+                tx.run(_filing_edge_query(*key), ticker=ticker, rows=rows).consume()
+            tx.run(UPSERT_FILING, ticker=ticker, extraction_version=extraction_version, **source).consume()
+
+        try:
+            driver = self._get_driver()
+            if driver is None:
+                return False
+            with driver.session() as session:
+                session.execute_write(write)
+            return True
+        except Exception as e:
+            print(f"GraphService: replace_filing_relationships({ticker}, {source['accession']}) failed: "
+                  f"{type(e).__name__}: {e}")
+            return False
+
+    def get_filing_relationships(
+        self, ticker: str | None, key: str | None, types: list[str], indirect: bool = False, limit: int = 300
+    ) -> list[dict] | None:
+        """
+        Filing-sourced edges touching one company, newest filing first. The
+        company is matched by ticker, or by normalised name or alias (key).
+        indirect=True returns the next step out instead: edges of the companies
+        it is linked to. None if the graph can't be read, [] if there are none.
+        """
+        try:
+            driver = self._get_driver()
+            if driver is None:
+                return None
+            records, _, _ = driver.execute_query(
+                READ_INDIRECT_FILING_EDGES if indirect else READ_FILING_EDGES,
+                {"ticker": ticker, "key": key, "edge_types": [FILING_EDGE_TYPES[t] for t in types], "limit": limit},
+            )
+            return [{**r.data(), "type": r["edge_type"].lower()} for r in records]
+        except Exception as e:
+            print(f"GraphService: get_filing_relationships({ticker or key}) failed: {type(e).__name__}: {e}")
+            return None

@@ -33,6 +33,8 @@ from app.services.simulation import SimulationService
 from app.services.filing_search_service import FilingSearchService
 from app.services.smart_money_service import SmartMoneyService
 from app.services.graph_service import GraphService
+from app.services.filing_graph_service import FilingGraphService
+from app.services.filing_relationship_extractor import RELATIONSHIP_TYPES
 from app.agent import mcp_client
 from app.agent import skills
 from app.db import db
@@ -46,6 +48,7 @@ simulation_service = SimulationService()
 filing_search_service = FilingSearchService()
 smart_money_service = SmartMoneyService()
 graph_service = GraphService()
+filing_graph_service = FilingGraphService(graph_service, filing_search_service, sec_service)
 
 
 def _cap_list(items, limit, label="items"):
@@ -234,6 +237,12 @@ def _get_ticker_relationships(ticker: str):
     return result
 
 
+def _search_filing_relationships(
+    company: str, query: str, relationship_types: list | None = None, include_indirect: bool = False, limit: int = 6
+):
+    return filing_graph_service.search(company, query, relationship_types, include_indirect, limit)
+
+
 def _get_watchlist():
     return list(db.get_db().watchlist.find({}, {"_id": 0}))
 
@@ -279,6 +288,7 @@ TOOL_DISPATCH = {
     "find_smart_money_convergence": _find_smart_money_convergence,
     "get_investment_verdict": _get_investment_verdict,
     "get_ticker_relationships": _get_ticker_relationships,
+    "search_filing_relationships": _search_filing_relationships,
     "get_watchlist": _get_watchlist,
     "propose_watchlist_add": _propose_watchlist_add,
     "load_skill": _load_skill,
@@ -498,6 +508,39 @@ TOOLS = [
             "type": "object",
             "properties": {"ticker": {"type": "string"}},
             "required": ["ticker"],
+        },
+    },
+    {
+        "name": "search_filing_relationships",
+        "description": (
+            "Finds what SEC filings say about how companies are connected: who supplies or manufactures for a "
+            "company, its customers, named competitors, partners and license deals, and the risks and dependencies "
+            "it discloses. Returns the filing passages to cite, each tagged with the relationships it supports. "
+            "Prefer this over search_filings for questions about links between companies or supply-chain and "
+            "customer dependence; use search_filings for anything else in a filing, or if this finds nothing. "
+            "Also works from the other side: pass a supplier to see which filings name it. Only some companies' "
+            "filings have been read so far (Nvidia first), and each passage gives only that filer's side. If a "
+            "passage doesn't name a party ('one direct customer'), tell the user the filing doesn't name it and "
+            "don't guess. Not for trading activity; that's get_ticker_relationships."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string", "description": "Ticker (NVDA), or a name for a company with no US ticker (Samsung)"},
+                "query": {"type": "string", "description": "What to find, in words a filing would use"},
+                "relationship_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(RELATIONSHIP_TYPES)},
+                    "description": "Limit to these types. Omit unless the question is clearly about only some of them.",
+                },
+                "include_indirect": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also follow one more link, e.g. the other companies linked to this company's customer.",
+                },
+                "limit": {"type": "integer", "default": 6, "description": "Max passages, up to 10"},
+            },
+            "required": ["company", "query"],
         },
     },
     {
