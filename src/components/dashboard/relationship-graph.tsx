@@ -18,6 +18,8 @@ const TYPE_COLOR: Record<RelationshipGraphNode["type"], string> = {
     sector: "#94a3b8",
     congress: "#8b5cf6",
     institution: "#3b82f6",
+    linked_company: "#14b8a6",
+    risk: "#f43f5e",
 };
 
 const TYPE_LABEL: Record<RelationshipGraphNode["type"], string> = {
@@ -25,7 +27,11 @@ const TYPE_LABEL: Record<RelationshipGraphNode["type"], string> = {
     sector: "Sector",
     congress: "Congress",
     institution: "Institution",
+    linked_company: "Company",
+    risk: "Risk",
 };
+
+const LEGEND_TYPES: RelationshipGraphNode["type"][] = ["congress", "institution", "linked_company", "risk"];
 
 function edgeColor(direction?: string | null) {
     if (direction === "buy") return "#22c55e";
@@ -33,13 +39,20 @@ function edgeColor(direction?: string | null) {
     return "#94a3b8";
 }
 
+function edgeTitle(edge: RelationshipGraphEdge, labels: Map<string, string>) {
+    if (edge.direction) return `${edge.direction}${edge.date ? ` on ${edge.date}` : ""}`;
+    if (!edge.date) return null;
+    // Only filing relationships have a label and a date but no direction.
+    return `${labels.get(edge.source)} ${edge.label} ${labels.get(edge.target)} (filed ${edge.date})`;
+}
+
 function truncate(label: string, max: number) {
     return label.length > max ? `${label.slice(0, max - 1)}…` : label;
 }
 
-// A compact radial view of get_ticker_relationships' graph: the ticker in
-// the center, everything connected to it (sector, Congress members,
-// tracked institutions) arranged around it. Deliberately a hand-rolled SVG,
+// A compact radial view of the relationship tools' graphs: the ticker in the
+// center, everything connected to it (sector, Congress members and tracked
+// institutions; companies and risks named in SEC filings) arranged around it. Deliberately a hand-rolled SVG,
 // not a new charting dependency - this app's existing chart convention
 // (Recharts) has no network-graph primitive, and the node count here is
 // small enough (capped upstream to 15 per actor type) that a fixed radial
@@ -59,7 +72,12 @@ export function RelationshipGraph({ ticker, nodes, edges }: RelationshipGraphPro
         return map;
     }, [companyNode, outerNodes]);
 
+    const labels = useMemo(() => new Map(nodes.map((n) => [n.id, n.label])), [nodes]);
+
     if (!companyNode) return null;
+
+    const legendTypes = LEGEND_TYPES.filter((type) => nodes.some((n) => n.type === type));
+    const hasTrades = edges.some((e) => e.direction);
 
     return (
         <div className="mt-2 pt-2 border-t border-border/50">
@@ -68,13 +86,14 @@ export function RelationshipGraph({ ticker, nodes, edges }: RelationshipGraphPro
                 viewBox={`0 0 ${SIZE} ${SIZE}`}
                 className="block w-full max-w-[260px] h-auto mx-auto"
                 role="img"
-                aria-label={`Relationship graph for ${ticker}: sector, Congress trades and institution trades`}
+                aria-label={`Relationship graph for ${ticker}: ${outerNodes.map((n) => n.label).join(", ")}`}
             >
                 {edges.map((e, i) => {
                     const from = positions.get(e.source);
                     const to = positions.get(e.target);
                     if (!from || !to) return null;
                     const dimmed = hovered !== null && hovered !== e.source && hovered !== e.target;
+                    const title = edgeTitle(e, labels);
                     return (
                         <line
                             key={`${e.source}-${e.target}-${i}`}
@@ -86,7 +105,7 @@ export function RelationshipGraph({ ticker, nodes, edges }: RelationshipGraphPro
                             strokeWidth={hovered === e.source || hovered === e.target ? 2 : 1}
                             opacity={dimmed ? 0.15 : 0.55}
                         >
-                            {e.direction && <title>{`${e.direction}${e.date ? ` on ${e.date}` : ""}`}</title>}
+                            {title && <title>{title}</title>}
                         </line>
                     );
                 })}
@@ -120,18 +139,21 @@ export function RelationshipGraph({ ticker, nodes, edges }: RelationshipGraphPro
                 })}
             </svg>
             <div className="mt-1 flex flex-wrap justify-center gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
-                <span className="flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-full" style={{ background: TYPE_COLOR.congress }} /> Congress
-                </span>
-                <span className="flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-full" style={{ background: TYPE_COLOR.institution }} /> Institution
-                </span>
-                <span className="flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-full" style={{ background: "#22c55e" }} /> Buy
-                </span>
-                <span className="flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-full" style={{ background: "#ef4444" }} /> Sell
-                </span>
+                {legendTypes.map((type) => (
+                    <span key={type} className="flex items-center gap-1">
+                        <span className="inline-block h-2 w-2 rounded-full" style={{ background: TYPE_COLOR[type] }} /> {TYPE_LABEL[type]}
+                    </span>
+                ))}
+                {hasTrades && (
+                    <>
+                        <span className="flex items-center gap-1">
+                            <span className="inline-block h-2 w-2 rounded-full" style={{ background: "#22c55e" }} /> Buy
+                        </span>
+                        <span className="flex items-center gap-1">
+                            <span className="inline-block h-2 w-2 rounded-full" style={{ background: "#ef4444" }} /> Sell
+                        </span>
+                    </>
+                )}
             </div>
         </div>
     );

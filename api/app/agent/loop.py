@@ -82,10 +82,24 @@ UNTRUSTED_CONTENT_RULE = (
 SYSTEM_PROMPT = BASE_SYSTEM_PROMPT + "\n" + UNTRUSTED_CONTENT_RULE + "\n"
 
 
+def _describe_relationships(relationships: list[dict]) -> str:
+    """Filing relationships in words, e.g. 'TSM, MU supply NVDA; NVDA competes with AMD, INTC'."""
+    groups: dict[tuple, list[str]] = {}
+    for r in relationships:
+        # Several suppliers of one customer read best grouped by customer; the rest by filer.
+        shared, listed = (r["target"], r["source"]) if r["type"] == "supplies" else (r["source"], r["target"])
+        groups.setdefault((r["type"], shared), []).append(listed.replace("_", " "))
+    return "; ".join(
+        f"{', '.join(listed)} {'supply' if len(listed) > 1 else 'supplies'} {shared}" if kind == "supplies"
+        else f"{shared} {kind.replace('_', ' ')} {', '.join(listed)}"
+        for (kind, shared), listed in groups.items()
+    )
+
+
 def _search_filings_to_citable_blocks(result_json: str):
     """
-    Converts search_filings' dispatch() result (a JSON string, like every
-    other tool's) into Anthropic `search_result` content blocks so the
+    Converts search_filings' or search_filing_relationships' dispatch()
+    result (a JSON string, like every other tool's) into Anthropic `search_result` content blocks so the
     model's answer can cite the exact chunk a claim came from - not just
     paraphrase an opaque blob of filing text. Falls back to the plain
     string (today's behavior, no citations) if parsing fails or there are
@@ -106,7 +120,13 @@ def _search_filings_to_citable_blocks(result_json: str):
         text = m.get("chunk_text")
         if not text:
             continue
-        title = f"{data.get('ticker', '')} {m.get('form_type', '')} ({m.get('filed_date', '')})".strip()
+        ticker = m.get("ticker") or data.get("ticker", "")
+        title = f"{ticker} {m.get('form_type', '')} ({m.get('filed_date', '')})".strip()
+        # The API rejects a tool_result that mixes search_result with text
+        # blocks, so the title is where the model sees which relationships a
+        # passage supports. Inside the passage they'd be citable as filing text.
+        if m.get("relationships"):
+            title += f": {_describe_relationships(m['relationships'])}"
         blocks.append({
             "type": "search_result",
             "source": m.get("url") or "unknown",
@@ -185,6 +205,41 @@ def _relationships_to_graph_event(result_text: str):
     if len(nodes) <= 1:
         return None
     return {"type": "relationship_graph", "ticker": ticker, "nodes": nodes, "edges": edges}
+
+
+def _filing_relationships_to_graph_event(result_text: str):
+    """
+    The same side event as _relationships_to_graph_event(), for
+    search_filing_relationships: the asked-about company in the center, and
+    the companies and risks the returned passages link it to. Returns None
+    when there is nothing to draw.
+    """
+    try:
+        data = json.loads(result_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("company"):
+        return None
+
+    center = data["company"]
+    nodes = {center: {"id": f"company:{center}", "label": center, "type": "company"}}
+    edges = {}
+    for match in data.get("matches") or []:
+        for r in match.get("relationships") or []:
+            for name, is_risk in ((r["source"], False), (r["target"], r["type"] == "exposed_to_risk")):
+                kind = "risk" if is_risk else "linked_company"
+                nodes.setdefault(name, {"id": f"{kind}:{name}", "label": name.replace("_", " ") if is_risk else name, "type": kind})
+            # Matches come best first, so the first passage for a link dates it.
+            edges.setdefault((r["source"], r["type"], r["target"]), {
+                "source": nodes[r["source"]]["id"],
+                "target": nodes[r["target"]]["id"],
+                "label": r["type"].replace("_", " "),
+                "date": match.get("filed_date"),
+            })
+
+    if not edges:
+        return None
+    return {"type": "relationship_graph", "ticker": center, "nodes": list(nodes.values()), "edges": list(edges.values())}
 
 
 _SEARCH_HIT_RE = re.compile(r"^\d+\.\s+(.+?)\n\s*URL:\s+(\S+)\n\s*Summary:\s+(.+?)(?=\n\d+\.\s|\Z)", re.DOTALL | re.MULTILINE)
@@ -269,8 +324,8 @@ def run_agent_turn(messages: list[dict], reflect: bool = False):
       {"type": "error", "message": "..."}
       {"type": "done"}
 
-    citation events come from search_filings results and from MCP tool
-    results (web search) - see _search_filings_to_citable_blocks() and
+    citation events come from search_filings and search_filing_relationships
+    results and from MCP tool results (web search) - see _search_filings_to_citable_blocks() and
     _mcp_result_to_citable_blocks(). Anthropic's citations feature attaches
     structured source info to spans of the model's own generated text as it
     streams, via `search_result` content blocks with citations enabled in
@@ -450,7 +505,12 @@ def run_agent_turn(messages: list[dict], reflect: bool = False):
                 if graph_event:
                     yield graph_event
 
-            if block.name == "search_filings":
+            if block.name == "search_filing_relationships":
+                graph_event = _filing_relationships_to_graph_event(result_text)
+                if graph_event:
+                    yield graph_event
+
+            if block.name in ("search_filings", "search_filing_relationships"):
                 tool_content = _search_filings_to_citable_blocks(result_text)
             elif block.name not in TOOL_DISPATCH:
                 # Not one of this file's static tools, so it came from the

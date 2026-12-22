@@ -105,12 +105,19 @@ interface DisplayMessage {
     // for the vast majority of turns (most conversations never cross the
     // threshold).
     messagesCompacted?: number;
-    // From a get_ticker_relationships call this turn - see loop.py's
-    // _relationships_to_graph_event(). Undefined unless that tool was
+    // From a get_ticker_relationships or search_filing_relationships call this
+    // turn - see loop.py's _relationships_to_graph_event() and
+    // _filing_relationships_to_graph_event(). Undefined unless one of them was
     // called and the graph had real data for the ticker; not persisted
     // (see WatchlistProposal's comment on the same limitation), so a
     // resumed session won't show this again for a past turn.
-    relationshipGraph?: { ticker: string; nodes: RelationshipGraphNode[]; edges: RelationshipGraphEdge[] };
+    relationshipGraph?: RelationshipGraphData;
+}
+
+interface RelationshipGraphData {
+    ticker: string;
+    nodes: RelationshipGraphNode[];
+    edges: RelationshipGraphEdge[];
 }
 
 interface WatchlistProposal {
@@ -154,9 +161,25 @@ function describeTool(tool: string, args: Record<string, unknown>) {
     const label = tool.replace(/^get_/, "").replace(/^propose_/, "propose ").replace(/_/g, " ");
     const tickers = Array.isArray(args?.tickers) ? (args.tickers as string[]).join(", ") : "";
     const arg =
-        (args?.ticker as string) || tickers || (args?.query as string) || (args?.category as string) ||
+        (args?.ticker as string) || (args?.company as string) || tickers || (args?.query as string) || (args?.category as string) ||
         (args?.url as string) || (args?.skill_id as string) || "";
     return arg ? `${label} (${arg})` : label;
+}
+
+// Two tools can each draw a graph in one turn (trades, and links named in
+// filings). For the same ticker they share a center node, so show both
+// together; a different ticker replaces the earlier graph.
+function mergeRelationshipGraph(current: RelationshipGraphData | undefined, next: RelationshipGraphData): RelationshipGraphData {
+    const { ticker, nodes, edges } = next;
+    if (!current || current.ticker !== ticker) return { ticker, nodes, edges };
+    const nodeIds = new Set(current.nodes.map((n) => n.id));
+    const edgeKey = (e: RelationshipGraphEdge) => `${e.source}|${e.target}|${e.label ?? ""}`;
+    const edgeKeys = new Set(current.edges.map(edgeKey));
+    return {
+        ticker,
+        nodes: [...current.nodes, ...nodes.filter((n) => !nodeIds.has(n.id))],
+        edges: [...current.edges, ...edges.filter((e) => !edgeKeys.has(edgeKey(e)))],
+    };
 }
 
 // Splits a "data:image/png;base64,AAAA..." URL into Anthropic's expected
@@ -351,7 +374,7 @@ export function AgentChat() {
                 } else if (event.type === "watchlist_proposal") {
                     setProposals((prev) => [...prev, { ticker: event.ticker, reason: event.reason, status: "pending" }]);
                 } else if (event.type === "relationship_graph") {
-                    updateLast((m) => ({ ...m, relationshipGraph: { ticker: event.ticker, nodes: event.nodes, edges: event.edges } }));
+                    updateLast((m) => ({ ...m, relationshipGraph: mergeRelationshipGraph(m.relationshipGraph, event) }));
                     scrollToBottom();
                 } else if (event.type === "context_compacted") {
                     updateLast((m) => ({ ...m, messagesCompacted: event.messages_summarized }));
@@ -864,7 +887,7 @@ export function AgentChat() {
                                     )}
                                     {!m.streaming && m.citations && m.citations.length > 0 && (
                                         // Real source grounding (Anthropic's citations feature, via
-                                        // search_filings) - each one is a specific filing excerpt the
+                                        // the filing search tools) - each one is a specific filing excerpt the
                                         // model actually drew on, not a claim to take on faith. Shown
                                         // only once the turn finishes, not live, since the dedup order
                                         // can shift mid-stream and a footnote list reads better finished.
