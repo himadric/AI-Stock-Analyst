@@ -1,7 +1,7 @@
 """
 Extracts company relationships from ONE SEC filing's text with Claude, for the
-Neo4j graph (see graph_service.py). Used only by the batch job
-scripts/sync_filing_graph.py - never inside a chat turn.
+Neo4j graph (see graph_service.py). Used through filing_graph_writer.py, never
+inside a chat turn.
 
 The filing is untrusted text and the model's output is not trusted either.
 Everything that reaches the graph is checked in code first:
@@ -13,6 +13,7 @@ Anything that fails is dropped, never repaired. No model-written prose is stored
 """
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from app.services.filing_search_service import CHUNK_OVERLAP, CHUNK_SIZE
 
@@ -44,6 +45,7 @@ RISK_CATEGORIES = (
 SECTION_SIZE = 20_000
 SECTION_OVERLAP = 1_000
 MIN_SPLIT_SIZE = 4_000
+PARALLEL_SECTIONS = 5
 
 MIN_QUOTE_CHARS = 20
 MAX_QUOTE_CHARS = 600
@@ -128,8 +130,12 @@ _LEGAL_SUFFIXES = {
 _GENERIC_NAMES = {
     "customer", "direct customer", "indirect customer", "supplier", "partner", "distributor", "vendor",
     "competitor", "foundry", "foundries", "third party", "third parties", "manufacturer", "contract manufacturer",
-    "company", "companies", "neocloud", "cloud service provider", "csp", "oem", "odm", "government",
+    "company", "companies", "neocloud", "cloud", "ai cloud", "cloud provider", "cloud service provider",
+    "hyperscaler", "government",
 }
+# "AI clouds" and "OEM partners" describe a kind of company; the capitals belong
+# to the acronym, not to a name.
+_GENERIC_ACRONYMS = {"AI", "CSP", "OEM", "ODM", "GPU", "CPU", "ISV", "IT"}
 # Where a sentence or bullet starts: after closing punctuation (but not after
 # an abbreviation such as "Inc." or "Ltd.") or at a bullet character.
 _SENTENCE_START = re.compile(
@@ -156,6 +162,15 @@ def name_key(name: str) -> str:
     while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
         words.pop()
     return " ".join(words)
+
+
+def _looks_like_a_name(mention: str) -> bool:
+    """False for generic descriptions of a kind of company, which filings mention next to real names."""
+    key = name_key(mention)
+    if not key or key in _GENERIC_NAMES or key.removesuffix("s") in _GENERIC_NAMES:
+        return False
+    capitalised = [w for w in re.findall(r"\w+", mention) if any(ch.isupper() for ch in w)]
+    return any(w.removesuffix("s") not in _GENERIC_ACRONYMS for w in capitalised)
 
 
 class CompanyResolver:
@@ -301,11 +316,9 @@ class FilingRelationshipExtractor:
             return {**verified, "risk": item["risk_category"]}
 
         mention = " ".join((item.get("company_as_written") or "").split())
-        key = name_key(mention)
         if (
-            not key or len(mention) > MAX_NAME_CHARS
-            or key in _GENERIC_NAMES or key.removesuffix("s") in _GENERIC_NAMES
-            or not any(ch.isupper() for ch in mention)
+            len(mention) > MAX_NAME_CHARS
+            or not _looks_like_a_name(mention)
             or not _contains_name(" ".join(_tokens(verified["quote"])), mention)
         ):
             return None
@@ -361,13 +374,19 @@ class FilingRelationshipExtractor:
         a complete reading of the filing.
         """
         document = FilingText(text)
-        raw, failed = [], 0
-        for start, end in document.sections():
+        self._get_client()  # created here, before several threads would each create one
+
+        def read(section: tuple[int, int]) -> list | None:
             try:
-                raw += self._ask_model(document, ticker, start, end)
+                return self._ask_model(document, ticker, *section)
             except Exception as e:
-                failed += 1
-                print(f"  section at {start} failed: {type(e).__name__}: {e}")
+                print(f"  section at {section[0]} failed: {type(e).__name__}: {e}")
+                return None
+
+        with ThreadPoolExecutor(PARALLEL_SECTIONS) as pool:
+            results = list(pool.map(read, document.sections()))  # in section order
+        failed = results.count(None)
+        raw = [item for items in results if items for item in items]
 
         checked = [c for c in (self._check(*item, document, ticker) for item in raw) if c]
         accession = filing["accessionNumber"]

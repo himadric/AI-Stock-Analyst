@@ -23,9 +23,8 @@ server currently exposes.
 """
 import json
 import traceback
-from urllib.parse import urlparse
 from app.services.finance import FinanceService
-from app.services.sec import SECService
+from app.services.sec import SECService, is_sec_url
 from app.services.sentiment_service import SentimentService
 from app.services.institution_service import InstitutionService
 from app.services.congress_service import CongressService
@@ -34,7 +33,8 @@ from app.services.filing_search_service import FilingSearchService
 from app.services.smart_money_service import SmartMoneyService
 from app.services.graph_service import GraphService
 from app.services.filing_graph_service import FilingGraphService
-from app.services.filing_relationship_extractor import RELATIONSHIP_TYPES
+from app.services.filing_graph_writer import FilingGraphWriter
+from app.services.filing_relationship_extractor import RELATIONSHIP_TYPES, FilingRelationshipExtractor
 from app.agent import mcp_client
 from app.agent import skills
 from app.db import db
@@ -49,6 +49,9 @@ filing_search_service = FilingSearchService()
 smart_money_service = SmartMoneyService()
 graph_service = GraphService()
 filing_graph_service = FilingGraphService(graph_service, filing_search_service, sec_service)
+filing_graph_writer = FilingGraphWriter(
+    filing_search_service, graph_service, FilingRelationshipExtractor(filing_graph_service.resolver)
+)
 
 
 def _cap_list(items, limit, label="items"):
@@ -158,15 +161,11 @@ def _get_filings(ticker: str):
     return _cap_list(sec_service.get_filings(ticker), 10, "filings")
 
 
-_ALLOWED_FILING_HOSTS = {"sec.gov", "www.sec.gov", "data.sec.gov"}
-
-
 def _get_filing_text(url: str):
     # Restrict to sec.gov: `url` is effectively model-chosen (from filing/news
     # content it has read), so this needs a real allow-list, not just trust in
     # the tool description, to stay closed against indirect prompt injection.
-    host = urlparse(url).netloc.lower()
-    if host not in _ALLOWED_FILING_HOSTS:
+    if not is_sec_url(url):
         return {"error": "get_filing_text only fetches sec.gov URLs (use a URL from get_filings)."}
     text = sec_service.get_filing_text(url)
     if not text:
@@ -446,7 +445,7 @@ TOOLS = [
             "Semantic search across a ticker's SEC filings for a topic or question, e.g. 'margin pressure "
             "guidance' or 'risk factors about competition'. Use this instead of get_filing_text when you need "
             "to find something across filings rather than read one you already have a URL for. If nothing has "
-            "been searched for this ticker yet, the most recent filings are fetched and indexed automatically "
+            "been searched for this ticker yet, its latest 10-K and 10-Q are fetched and indexed automatically "
             "on first use, which takes longer than other tools."
         ),
         "input_schema": {
@@ -519,7 +518,7 @@ TOOLS = [
             "Prefer this over search_filings for questions about links between companies or supply-chain and "
             "customer dependence; use search_filings for anything else in a filing, or if this finds nothing. "
             "Also works from the other side: pass a supplier to see which filings name it. Only some companies' "
-            "filings have been read so far (Nvidia first), and each passage gives only that filer's side. If a "
+            "filings have been read so far, and each passage gives only that filer's side. If a "
             "passage doesn't name a party ('one direct customer'), tell the user the filing doesn't name it and "
             "don't guess. Not for trading activity; that's get_ticker_relationships."
         ),

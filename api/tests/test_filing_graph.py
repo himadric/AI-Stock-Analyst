@@ -8,12 +8,15 @@ No API keys, network or database. Run from api/:
 import json
 import os
 import sys
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.services import filing_relationship_extractor as extractor_module
+from app.services.filing_graph_writer import FilingGraphWriter
 from app.services.filing_graph_service import MAX_RESULT_CHARS, FilingGraphService
 from app.services.filing_relationship_extractor import (
     CompanyResolver, FilingRelationshipExtractor, FilingText, name_key,
@@ -61,12 +64,13 @@ class FakeClaude:
     """Replies with the given items for every section; an exception instance is raised instead."""
 
     def __init__(self, *replies):
-        self.replies, self.calls = list(replies), []
+        self.replies, self.calls, self.lock = list(replies), [], threading.Lock()
         self.messages = SimpleNamespace(create=self._create)
 
     def _create(self, **kwargs):
-        self.calls.append(kwargs)
-        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        with self.lock:  # sections are read in parallel
+            self.calls.append(kwargs)
+            reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         if isinstance(reply, Exception):
             raise reply
         if isinstance(reply, str):
@@ -130,6 +134,16 @@ class ExtractionChecks(unittest.TestCase):
             item("exposed_to_risk", risk, risk="world_ending"),
             item("supplies", self.FOUNDRY, "TSMC"),
         ]), [])
+
+    def test_rejects_kinds_of_companies_written_with_capitals(self):
+        for name in ("AI clouds", "AI Clouds", "Hyperscalers", "OEMs", "ODM partners", "AI cloud providers", "Cloud service providers"):
+            text = f"{name} are among our partners in many regions of the world."
+            self.assertEqual(extract([item("partners_with", text, name)], text)["relationships"], [], name)
+
+    def test_keeps_real_names_that_look_similar(self):
+        for name in ("xAI", "C3 AI", "SK hynix", "eBay", "AI21 Labs", "CoreWeave", "Cloudflare", "GE", "IBM", "US Foods"):
+            text = f"{name} is among our partners in many regions of the world."
+            self.assertEqual(len(extract([item("partners_with", text, name)], text)["relationships"]), 1, name)
 
     def test_unnamed_customer_is_kept_as_a_risk(self):
         risk = "sales to one direct customer represented 22% of total revenue"
@@ -261,6 +275,198 @@ class Retrieval(unittest.TestCase):
         far = [edge("AMD", "Shared words here.", "c9")]
         matches = service([edge("MU", "Shared words here too.", "c1")], indirect=far).search("NVDA", "shared words", include_indirect=True)["matches"]
         self.assertEqual([m["relationships"][0]["target"] for m in matches], ["MU", "AMD"])
+
+
+def report(form, accession, date):
+    return {"accessionNumber": accession, "form": form, "filingDate": date, "link": "https://www.sec.gov/x.htm", "size": 1}
+
+
+NEWEST_FIRST = [report("10-Q", "q3", "2026-12-09"), report("10-Q", "q2", "2026-08-26"), report("10-K", "k", "2026-02-25")]
+
+
+class FakeIndex:
+    """Pinecone's upsert and fetch, in memory. Fails after `fail_after` upserts."""
+
+    def __init__(self, fail_after=None):
+        self.ids, self.fail_after = set(), fail_after
+
+    def upsert_records(self, records, namespace):
+        if self.fail_after == 0:
+            raise RuntimeError("down")
+        if self.fail_after:
+            self.fail_after -= 1
+        self.ids |= {r["_id"] for r in records}
+
+    def fetch(self, ids, namespace):
+        return SimpleNamespace(vectors={i: None for i in ids if i in self.ids})
+
+
+def search_service(filings=(), text=TEXT, index=None):
+    def get_filings(ticker, form_types=("10-K", "10-Q", "20-F", "6-K")):
+        return [f for f in filings if f["form"] in form_types][:4]
+
+    search = FilingSearchService.__new__(FilingSearchService)  # skips connecting to Pinecone
+    search.index = index or FakeIndex()
+    search.sec_service = SimpleNamespace(
+        ticker_cik_map=SEC.ticker_cik_map, get_filings=get_filings, get_filing_text=lambda link: text,
+    )
+    return search
+
+
+class FakeGraph:
+    def __init__(self, read=(), writable=True):
+        self.read, self.writable, self.stored = read, writable, {}
+
+    def get_filings_read(self, ticker=None):
+        if self.read is None:
+            return None
+        return [{"ticker": "NVDA", "accession": a, "extraction_version": extractor_module.EXTRACTION_VERSION} for a in self.read]
+
+    def replace_filing_relationships(self, ticker, filing, relationships, version):
+        self.stored[filing["accessionNumber"]] = relationships
+        return self.writable
+
+
+class Uploading(unittest.TestCase):
+    def test_new_ticker_gets_the_annual_and_the_latest_quarterly_report(self):
+        result = search_service(NEWEST_FIRST).ingest_ticker_filings("NVDA")
+        self.assertEqual([r["accessionNumber"] for r in result["ingested"]], ["k", "q3"])
+
+    def test_foreign_company_gets_its_20f_even_after_many_6ks(self):
+        filings = [report("6-K", f"six{i}", "2026-12-01") for i in range(6)] + [report("20-F", "f", "2026-04-01")]
+        self.assertEqual([f["accessionNumber"] for f in search_service(filings).latest_reports("TSM")], ["f", "six0"])
+
+    def test_explicit_count_still_takes_the_newest(self):
+        result = search_service(NEWEST_FIRST).ingest_ticker_filings("NVDA", max_filings=2)
+        self.assertEqual([r["accessionNumber"] for r in result["ingested"]], ["q3", "q2"])
+
+    def test_half_uploaded_filing_does_not_look_uploaded(self):
+        search = search_service(text="x" * 300_000, index=FakeIndex(fail_after=1))
+        self.assertEqual(search.ingest_filing("NVDA", FILING)["status"], "error")
+        self.assertTrue(search.index.ids)
+        self.assertEqual(search.get_indexed_status("NVDA", [FILING["accessionNumber"]]), {FILING["accessionNumber"]: False})
+
+
+class Linking(unittest.TestCase):
+    ITEM = item("supplies", ExtractionChecks.FOUNDRY, "TSMC", supplier="other_company")
+
+    def writer(self, graph, *replies, search=None):
+        self.claude = FakeClaude(*(replies or [[self.ITEM]]))
+        return FilingGraphWriter(search or search_service(), graph, FilingRelationshipExtractor(CompanyResolver(SEC), self.claude))
+
+    def test_stores_the_relationships(self):
+        graph = FakeGraph()
+        result = self.writer(graph).link_filing("NVDA", FILING)
+        self.assertEqual((result["status"], len(result["relationships"])), ("linked", 1))
+        self.assertEqual(len(graph.stored[FILING["accessionNumber"]]), 1)
+
+    def test_filing_already_linked_costs_nothing(self):
+        graph = FakeGraph(read=[FILING["accessionNumber"]])
+        self.assertEqual(self.writer(graph).link_filing("NVDA", FILING), {"status": "already_linked"})
+        self.assertEqual((self.claude.calls, graph.stored), ([], {}))
+        self.assertEqual(self.writer(graph).link_filing("NVDA", FILING, force=True)["status"], "linked")
+
+    def test_unavailable_graph_is_an_error_before_reading(self):
+        self.assertEqual(self.writer(FakeGraph(read=None)).link_filing("NVDA", FILING)["status"], "error")
+        self.assertEqual(self.claude.calls, [])
+
+    def test_nothing_is_stored_when_reading_goes_wrong(self):
+        for reply in ("refusal", RuntimeError("overloaded"), []):  # [] from a 10-K is a reading problem
+            graph = FakeGraph()
+            self.assertEqual(self.writer(graph, reply).link_filing("NVDA", FILING)["status"], "error", reply)
+            self.assertEqual(graph.stored, {})
+
+    def test_failed_write_is_an_error(self):
+        self.assertEqual(self.writer(FakeGraph(writable=False)).link_filing("NVDA", FILING)["status"], "error")
+
+    def test_dry_run_reads_but_stores_nothing(self):
+        graph = FakeGraph(read=None)
+        self.assertEqual(len(self.writer(graph).link_filing("NVDA", FILING, store=False)["relationships"]), 1)
+        self.assertEqual(graph.stored, {})
+
+    def test_unlinked_are_the_uploaded_ones_not_in_the_graph(self):
+        search = search_service(NEWEST_FIRST)
+        search.index.ids = {"NVDA-q3-0", "NVDA-k-0"}
+        waiting = self.writer(FakeGraph(read=["q3"]), search=search).unlinked_filings("NVDA")
+        self.assertEqual(waiting, [{k: NEWEST_FIRST[2][k] for k in ("accessionNumber", "form", "filingDate", "link")}])
+        self.assertEqual(self.writer(FakeGraph(read=None), search=search).unlinked_filings("NVDA"), [])
+
+    def test_sections_are_read_in_parallel_but_kept_in_order(self):
+        # Every section must be in flight at once for the barrier to open.
+        barrier = threading.Barrier(3, timeout=10)
+        text = "One sentence here. " * 2500
+        self.assertEqual(len(FilingText(text).sections()), 3)
+        extractor = FilingRelationshipExtractor(CompanyResolver(SEC), FakeClaude([]))
+        seen = []
+
+        def ask(document, ticker, start, end):
+            barrier.wait()
+            return [(self.ITEM, start, end)]
+
+        extractor._ask_model = ask
+        extractor._check = lambda raw, start, end, document, ticker: seen.append(start)
+        self.assertEqual(extractor.extract("NVDA", FILING, text)["failed_sections"], 0)
+        self.assertEqual(seen, sorted(seen))
+
+
+class Endpoints(unittest.TestCase):
+    BODY = {"ticker": "nvda", **{k: FILING[k] for k in ("accessionNumber", "form", "filingDate", "link")}}
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.api import agent
+        app = FastAPI()
+        app.include_router(agent.router)
+        cls.agent, cls.client = agent, TestClient(app)
+
+    def use(self, search, graph):
+        writer = Linking.writer(self, graph, [Linking.ITEM], search=search)
+        for name, fake in (
+            ("filing_search_service", search), ("filing_graph_writer", writer),
+            ("filing_graph_service", FilingGraphService(graph, search, SEC)),
+        ):
+            patcher = mock.patch.object(self.agent, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def status(self):
+        params = {"ticker": "nvda", "accessionNumbers": FILING["accessionNumber"]}
+        return self.client.get("/filing_status", params=params).json()[FILING["accessionNumber"]]
+
+    def test_upload_then_link(self):
+        graph = FakeGraph()
+        self.use(search_service(), graph)
+        self.assertEqual(self.status(), {"indexed": False, "linked": False})
+        self.assertEqual(self.client.post("/ingest_filing", json=self.BODY).status_code, 200)
+        self.assertEqual(self.status(), {"indexed": True, "linked": False})
+        self.assertEqual(self.client.post("/link_filing", json=self.BODY).json(), {"status": "linked", "relationships": 1})
+        graph.read = [FILING["accessionNumber"]]
+        self.assertEqual(self.status(), {"indexed": True, "linked": True})
+        self.assertEqual(self.client.post("/link_filing", json=self.BODY).json(), {"status": "already_linked", "relationships": 0})
+
+    def test_failures_are_not_reported_as_success(self):
+        self.use(search_service(index=FakeIndex(fail_after=0)), FakeGraph(read=None))
+        for path in ("/ingest_filing", "/link_filing"):
+            response = self.client.post(path, json=self.BODY)
+            self.assertEqual(response.status_code, 502)
+            self.assertIsInstance(response.json()["detail"], str)
+        self.assertIsNone(self.status()["linked"])
+
+    def test_only_sec_links_are_fetched(self):
+        self.use(search_service(), FakeGraph())
+        for link in ("http://169.254.169.254/latest", "https://sec.gov.evil.com/x", "https://www.sec.gov@evil.com/x"):
+            for path in ("/ingest_filing", "/link_filing"):
+                self.assertEqual(self.client.post(path, json={**self.BODY, "link": link}).status_code, 422, link)
+
+    def test_unlinked_filings_accepts_a_name(self):
+        search = search_service(NEWEST_FIRST)
+        search.index.ids = {"NVDA-k-0"}
+        self.use(search, FakeGraph())
+        found = self.client.get("/unlinked_filings", params={"company": "Nvidia"}).json()
+        self.assertEqual((found["ticker"], [f["accessionNumber"] for f in found["filings"]]), ("NVDA", ["k"]))
+        self.assertEqual(self.client.get("/unlinked_filings", params={"company": "Samsung"}).json(), {"ticker": None, "filings": []})
 
 
 class ChatOutput(unittest.TestCase):

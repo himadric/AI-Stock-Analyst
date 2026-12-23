@@ -29,7 +29,7 @@ def main():
         print("Usage: python api/utils/ingest_filings.py TICKER [TICKER ...] [--max-filings N]")
         sys.exit(1)
 
-    max_filings = 2
+    max_filings = None  # the latest 10-K and 10-Q
     if "--max-filings" in args:
         i = args.index("--max-filings")
         max_filings = int(args[i + 1])
@@ -46,7 +46,7 @@ def main():
         sys.exit(1)
 
     for ticker in tickers:
-        print(f"Ingesting up to {max_filings} filing(s) for {ticker}...")
+        print(f"Ingesting {f'up to {max_filings} filing(s)' if max_filings else 'the latest annual and interim report'} for {ticker}...")
         result = service.ingest_ticker_filings(ticker, max_filings=max_filings)
         if "status" in result and result["status"] == "error":
             print(f"  Error: {result['message']}")

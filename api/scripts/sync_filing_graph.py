@@ -4,6 +4,9 @@ relationship graph: chunks go to Pinecone (as search_filings already uses),
 relationships extracted by Claude go to Neo4j. A filing already in the graph
 is skipped, so re-running only costs something when there is a new one.
 
+For bulk loads and re-reading. Day to day, the upload button on the Overview
+page and the chat fill the graph one filing at a time (POST /api/agent/link_filing).
+
 Usage (from api/, so .env is found):
     python scripts/sync_filing_graph.py                  # NVDA
     python scripts/sync_filing_graph.py NVDA --dry-run   # print what would be stored, write nothing
@@ -26,9 +29,8 @@ except ImportError:
 api_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(api_dir)
 
-from app.services.filing_relationship_extractor import (
-    EXTRACTION_VERSION, CompanyResolver, FilingRelationshipExtractor,
-)
+from app.services.filing_graph_writer import FilingGraphWriter
+from app.services.filing_relationship_extractor import CompanyResolver, FilingRelationshipExtractor
 from app.services.filing_search_service import FilingSearchService
 from app.services.graph_service import GraphService
 
@@ -51,7 +53,7 @@ def print_relationships(relationships: list[dict]):
         print(f"      \"{r['quote']}\"")
 
 
-def sync_filing(ticker, filing, search, graph, extractor, dry_run) -> bool:
+def sync_filing(ticker, filing, search, writer, dry_run) -> bool:
     """Reads one filing into Pinecone and Neo4j. Returns False, leaving the graph as it was, on any failure."""
     text = search.sec_service.get_filing_text(filing["link"])
     if not text:
@@ -65,18 +67,14 @@ def sync_filing(ticker, filing, search, graph, extractor, dry_run) -> bool:
             return False
         print(f"  indexed {ingested['chunks']} chunks in Pinecone")
 
-    result = extractor.extract(ticker, filing, text)
-    relationships = result["relationships"]
-    print(f"  {len(relationships)} relationships kept from {result['proposed']} proposed")
+    result = writer.link_filing(ticker, filing, text=text, force=True, store=not dry_run)
+    if result["status"] == "error":
+        print(f"  {result['message']}")
+        return False
+    print(f"  {len(result['relationships'])} relationships kept from {result['proposed']} proposed")
     if dry_run:
-        print_relationships(relationships)
-    if result["failed_sections"]:
-        print(f"  {result['failed_sections']} section(s) failed, so nothing was stored; the next run will retry")
-        return False
-    if not relationships and filing["form"] == "10-K":
-        print("  a 10-K with no relationships is more likely a reading problem than a fact; nothing stored")
-        return False
-    return dry_run or graph.replace_filing_relationships(ticker, filing, relationships, EXTRACTION_VERSION)
+        print_relationships(result["relationships"])
+    return True
 
 
 def main():
@@ -97,7 +95,7 @@ def main():
             sys.exit("Pinecone is not configured or unreachable (PINECONE_API_KEY).")
         if not graph.check_connection():
             sys.exit("Neo4j is not configured or unreachable (NEO4J_*; or resume a paused AuraDB instance).")
-    extractor = FilingRelationshipExtractor(CompanyResolver(search.sec_service))
+    writer = FilingGraphWriter(search, graph, FilingRelationshipExtractor(CompanyResolver(search.sec_service)))
 
     failures = 0
     for ticker in dict.fromkeys(t.upper() for t in args.tickers):
@@ -109,16 +107,15 @@ def main():
 
         done = set()
         if not args.dry_run and not args.force:
-            stored = graph.get_filings_read(ticker)
-            if stored is None:
+            done = writer.linked_accessions(ticker)
+            if done is None:
                 sys.exit("Could not read the graph; stopping rather than re-reading everything.")
-            done = {f["accession"] for f in stored if f["extraction_version"] == EXTRACTION_VERSION}
 
         for filing in select_filings(filings):
             print(f"{ticker} {filing['form']} filed {filing['filingDate']} ({filing['accessionNumber']})")
             if filing["accessionNumber"] in done:
                 print("  already in the graph")
-            elif not sync_filing(ticker, filing, search, graph, extractor, args.dry_run):
+            elif not sync_filing(ticker, filing, search, writer, args.dry_run):
                 failures += 1
 
     if failures:

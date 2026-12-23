@@ -88,25 +88,58 @@ export async function analyzeFiling(ticker: string, url: string) {
     return res.json();
 }
 
-// Indexes one filing into Pinecone for the chat agent's search_filings tool
-// (semantic search across filings). See docs/ARCHITECTURE.md "RAG over SEC filings".
-export async function ingestFiling(
-    ticker: string,
-    filing: { accessionNumber: string; form: string; filingDate: string; link: string }
-) {
-    const res = await apiFetch(`/agent/ingest_filing`, {
+export interface FilingRef {
+    accessionNumber: string;
+    form: string;
+    filingDate: string;
+    link: string;
+}
+
+async function postFiling(path: string, ticker: string, filing: FilingRef, failure: string) {
+    const { accessionNumber, form, filingDate, link } = filing;
+    const res = await apiFetch(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ticker, ...filing }),
+        body: JSON.stringify({ ticker, accessionNumber, form, filingDate, link }),
     });
-    if (!res.ok) throw new Error("Failed to ingest filing");
+    if (!res.ok) {
+        const detail = (await res.json().catch(() => null))?.detail;
+        throw new Error(typeof detail === "string" ? detail : failure);
+    }
     return res.json();
 }
 
-// Checks which filings (by accessionNumber) are already indexed in Pinecone,
-// in one call - so the upload button can show "already done" instead of
-// re-offering an upload that would just be a wasted no-op.
-export async function fetchFilingStatus(ticker: string, accessionNumbers: string[]): Promise<Record<string, boolean>> {
+// Indexes one filing into Pinecone for the chat agent's search_filings tool
+// (semantic search across filings). See docs/ARCHITECTURE.md "RAG over SEC filings".
+export async function ingestFiling(ticker: string, filing: FilingRef) {
+    return postFiling(`/agent/ingest_filing`, ticker, filing, "Failed to upload the filing");
+}
+
+// Reads one filing's company relationships into the Neo4j graph, for the chat
+// agent's search_filing_relationships tool. Can take a minute for a long 10-K;
+// does nothing if the filing is already there.
+export async function linkFiling(ticker: string, filing: FilingRef): Promise<{ status: "linked" | "already_linked"; relationships: number }> {
+    return postFiling(`/agent/link_filing`, ticker, filing, "Failed to add the filing's relationships");
+}
+
+// Filings the chat can already search but whose relationships aren't in the
+// graph yet. `company` is a ticker or a name, as the agent passed it to its tool.
+export async function fetchUnlinkedFilings(company: string): Promise<{ ticker: string | null; filings: FilingRef[] }> {
+    const res = await apiFetch(`/agent/unlinked_filings?company=${encodeURIComponent(company)}`);
+    if (!res.ok) throw new Error("Failed to check for unlinked filings");
+    return res.json();
+}
+
+// indexed: searchable in Pinecone. linked: relationships are in the graph, or
+// null when the graph is unavailable.
+export interface FilingStatus {
+    indexed: boolean;
+    linked: boolean | null;
+}
+
+// Checks which filings (by accessionNumber) are already done, in one call - so
+// the upload button offers only what is missing.
+export async function fetchFilingStatus(ticker: string, accessionNumbers: string[]): Promise<Record<string, FilingStatus>> {
     if (accessionNumbers.length === 0) return {};
     const res = await apiFetch(`/agent/filing_status?ticker=${ticker}&accessionNumbers=${accessionNumbers.join(",")}`);
     if (!res.ok) return {};
