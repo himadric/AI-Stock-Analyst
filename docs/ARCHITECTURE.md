@@ -285,8 +285,10 @@ All paths are prefixed with `/api`.
 | **agent** | `agent.py` → `agent/loop.py` + `agent/tools.py` | Anthropic Claude | see §4.4 |
 | `POST /agent/chat {messages}` | `run_agent_turn` | tool-use loop over 31 tools wrapping the services above, plus whatever an external MCP server dynamically exposes (3, as of writing) | `text/event-stream`, not JSON |
 | `POST /agent/multi_analysis {ticker}` | `run_multi_agent_analysis` | 4 concurrent subagents (threads), each a mini tool-loop over a filtered slice of the same tool registry | see §4.6; `text/event-stream` with its own nested event types on top of `text`/`error`/`done` |
-| `POST /agent/ingest_filing {ticker,accessionNumber,form,filingDate,link}` | `FilingSearchService.ingest_filing` | SECService + Pinecone | see §4.5; same primitive the `search_filings` tool's lazy fallback uses |
-| `GET /agent/filing_status?ticker&accessionNumbers` | `FilingSearchService.get_indexed_status` | one Pinecone `fetch()` call | `{accessionNumber: bool}`; drives the upload button's disabled/checked state |
+| `POST /agent/ingest_filing {ticker,accessionNumber,form,filingDate,link}` | `FilingSearchService.ingest_filing` | SECService + Pinecone | see §4.5; same primitive the `search_filings` tool's lazy fallback uses. 502 with a `detail` message on failure |
+| `POST /agent/link_filing` (same body) | `FilingGraphWriter.link_filing` | SECService + Claude (Haiku) + Neo4j | adds one filing's relationships to the graph, or returns `already_linked`; see §4.5. 502 with `detail` on failure |
+| `GET /agent/unlinked_filings?company` | `FilingGraphWriter.unlinked_filings` | SECService + Pinecone + Neo4j | `{ticker, filings}`: filings in Pinecone but not in the graph; the chat widget calls it after an answer |
+| `GET /agent/filing_status?ticker&accessionNumbers` | `FilingSearchService.get_indexed_status` + `FilingGraphWriter.linked_accessions` | one Pinecone `fetch()` call, one Neo4j read | `{accessionNumber: {indexed, linked}}` (`linked` is null when the graph is unavailable); drives the upload button's state |
 | `POST /agent/injection_demo {scenario,defenses_on}` | `injection_lab.run_injection_demo` | a synthetic, hand-authored `tool_use`/`tool_result` pair — no live network call, no real tool dispatched | see §4.9; `text/event-stream` with its own `verdict` event on top of `text`/`error`/`done` |
 
 ### 4.3 Services
@@ -463,7 +465,7 @@ FilingSearchService._has_data(ticker)?  (Pinecone describe_index_stats)
         │                                      │
     no data yet                            has data
         ▼                                      │
-ingest_ticker_filings(ticker, max_filings=2)    │
+ingest_ticker_filings(ticker)                   │
   → SECService.get_filings/get_filing_text      │
   → chunk (1200 chars, 150 overlap)              │
   → index.upsert_records(records, namespace=ticker)
@@ -480,10 +482,10 @@ ingest_ticker_filings(ticker, max_filings=2)    │
 
 **One ingestion primitive, three callers**, all in `FilingSearchService`:
 - `ingest_filing(ticker, filing)` — ingests exactly one filing. Record `_id`s are `{ticker}-{accessionNumber}-{chunk_index}`, so re-ingesting the same filing is a harmless no-op upsert.
-- `ingest_ticker_filings(ticker, max_filings=2)` — loops the above over the most recent filings. Used as `search_filings`'s **lazy fallback** when a ticker's namespace is empty, bounded to 2 filings so a first-time question doesn't stall the chat waiting on a full history.
+- `ingest_ticker_filings(ticker)` — runs the above for `latest_reports()`: the latest 10-K and 10-Q, or 20-F and 6-K (or the newest N with `max_filings=N`). Used as `search_filings`'s **lazy fallback** when a ticker's namespace is empty, bounded to 2 filings so a first-time question doesn't stall the chat waiting on a full history.
 - The standalone script `api/utils/ingest_filings.py TICKER [TICKER...] [--max-filings N]`, and the **upload button** next to each filing in the Overview page's "Recent SEC Filings" list (`POST /api/agent/ingest_filing`, one filing at a time) — both pre-populate ahead of ever asking, so the first real question doesn't pay the ingestion latency.
 
-**Already-indexed status:** right after the Overview page loads a ticker's filings, it calls `GET /agent/filing_status` with all their accession numbers in one request. `get_indexed_status()` checks each filing's first chunk id (`{ticker}-{accessionNumber}-0`) via a single Pinecone `fetch()` call — `fetch()` only returns ids that actually exist, so the response is a plain `{accessionNumber: bool}` map, no per-filing round-trip needed. Already-indexed filings render their upload button permanently disabled with a checkmark, instead of inviting a redundant (harmless but wasteful) re-upload; a fresh upload updates this optimistically client-side the moment it succeeds, without waiting on a second status fetch.
+**Upload status:** right after the Overview page loads a ticker's filings, it calls `GET /agent/filing_status` with all their accession numbers in one request. `get_indexed_status()` checks each filing's first chunk id (`{ticker}-{accessionNumber}-0`) via a single Pinecone `fetch()` call — `fetch()` only returns ids that actually exist, so no per-filing round-trip is needed. Chunk 0 is uploaded last, so a half-finished upload doesn't look done. The endpoint adds whether each filing is in the relationship graph. A filing that is in both renders its button disabled with a checkmark; one that is only in Pinecone gets an "Add relationships" button. An upload runs both stages, showing which one is running, and a failure shows its message under the filing and offers only the stage that is left.
 
 **Verified against the installed SDK, not just its docs** (see CLAUDE.md's Pinecone gotcha for the specific divergences found) — `upsert_records`/`search` are keyword-only, `search`'s `top_k`/`inputs` are flat kwargs, and `Hit` objects use `score` not `_score`.
 
@@ -508,11 +510,12 @@ flowchart LR
   R --> A[Cited passages]
 ```
 
-- **Write side** (`scripts/sync_filing_graph.py`, `update_filing_graph.yml`, manual only, dry run by default). Per filing: index it in Pinecone, extract with `claude-haiku-5-5`, check, then replace that filing's edges in one transaction and mark it read with a `Filing` node. Read filings are skipped, so a re-run only costs something when there is a new one. If any section fails, nothing is stored and the next run retries.
+- **Write side** (`FilingGraphWriter.link_filing()`, one filing per call). Extract with `claude-haiku-5-5` (five sections at a time), check, then replace that filing's edges in one transaction and mark it read with a `Filing` node. Read filings are skipped, so a re-run only costs something when there is a new one. If any section fails, nothing is stored and it can be tried again.
+- **What calls it.** The upload button, as its second stage. The chat widget, after any answer that searched a company's filings: it asks `/agent/unlinked_filings` which are missing and sends each one to `/agent/link_filing`, so the answer never waits. And `scripts/sync_filing_graph.py` (`update_filing_graph.yml`, manual only, dry run by default) for bulk loads and re-reading.
 - **Graph shape.** `SUPPLIES` (supplier → customer), `COMPETES_WITH`, `PARTNERS_WITH`, `EXPOSED_TO_RISK`, one edge per supporting sentence, each with its quote, passage, link, date and Pinecone chunk id. Counterparts matched to the SEC ticker list share the existing `Company` nodes; the rest (Samsung, SK Hynix) are `NamedCompany` nodes. Risks are a fixed list of categories.
 - **Trust.** The filing is untrusted and so is the extraction. Code, not the prompt, enforces the four types, that the quote is in the filing, and that the other company is named in it. The stored quote is the filing's own text. No model-written prose is stored.
 - **Read side** (`FilingGraphService.search()`). Edges for the company (optionally one company further out) are grouped by passage and ranked by whether Pinecone also matched their chunk, plus word overlap. Up to two slots go to semantic-only passages, because a filing that withholds a name has no company link to find. Either store can be down and the other still answers.
-- **Limits.** Only tickers the script has been run for are covered (Nvidia first), and a passage gives only the filer's side of a relationship. `--dry-run` prints what would be stored; read it before the first real run for a new ticker.
+- **Limits.** Only companies whose filings were uploaded or asked about are covered, so the first relationship question about a new company is answered from semantic search alone. And a passage gives only the filer's side of a relationship. The script's `--dry-run` prints what would be stored.
 
 ### 4.6 Multi-agent stock research
 

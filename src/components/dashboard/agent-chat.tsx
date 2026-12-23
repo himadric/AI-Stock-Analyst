@@ -14,6 +14,8 @@ import {
     addToWatchlist,
     streamAgentChat,
     streamMultiAgentAnalysis,
+    fetchUnlinkedFilings,
+    linkFiling,
     fetchQuotes,
     addPortfolioPosition,
     sellPortfolioPosition,
@@ -232,6 +234,12 @@ function storedToDisplay(msg: StoredChatMessage): DisplayMessage {
     };
 }
 
+// The company a filing-search tool call was about, or null for any other tool.
+function searchedCompany(tool: string, args: Record<string, unknown>): string | null {
+    const company = tool === "search_filings" ? args.ticker : tool === "search_filing_relationships" ? args.company : null;
+    return typeof company === "string" && company.trim() ? company.trim() : null;
+}
+
 export function AgentChat() {
     const [messages, setMessages] = useState<DisplayMessage[]>([]);
     const [input, setInput] = useState("");
@@ -258,6 +266,9 @@ export function AgentChat() {
     const [sessionId, setSessionId] = useState<string | null>(null);
     const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
     const [sidebarOpen, setSidebarOpen] = useState(false);
+    // Relationship reading that starts after an answer - see addRelationships().
+    const [graphProgress, setGraphProgress] = useState<{ state: "running" | "done" | "error"; text: string } | null>(null);
+    const graphQueueRef = useRef<Promise<void>>(Promise.resolve());
     const bottomRef = useRef<HTMLDivElement>(null);
     // useSearchParams reflects the URL's current ?ticker= regardless of where
     // this component is mounted in the tree (it's driven by Next's router
@@ -280,6 +291,40 @@ export function AgentChat() {
             const next = [...prev];
             next[next.length - 1] = updater(next[next.length - 1]);
             return next;
+        });
+    }
+
+    // Runs after an answer, never before it: for each company whose filings the
+    // turn searched, adds relationships from filings that are searchable but not
+    // in the graph yet. One request per filing, one at a time; a second turn's
+    // work waits for the first's, which also keeps a filing from being read twice.
+    function addRelationships(companies: Set<string>) {
+        graphQueueRef.current = graphQueueRef.current.then(async () => {
+            for (const company of companies) {
+                const { ticker: found, filings } = await fetchUnlinkedFilings(company).catch((e) => {
+                    console.error(e);
+                    return { ticker: null, filings: [] };
+                });
+                if (!found || filings.length === 0) continue;
+
+                let added = 0;
+                const failures: string[] = [];
+                for (const [i, filing] of filings.entries()) {
+                    const label = `${found}'s ${filing.form} filed ${filing.filingDate}`;
+                    const count = filings.length > 1 ? ` (${i + 1} of ${filings.length})` : "";
+                    setGraphProgress({ state: "running", text: `Adding relationships from ${label}${count}. You can keep chatting.` });
+                    try {
+                        added += (await linkFiling(found, filing)).relationships;
+                    } catch (e) {
+                        failures.push(`${label}: ${e instanceof Error ? e.message : "something went wrong"}`);
+                    }
+                }
+                setGraphProgress(
+                    failures.length > 0
+                        ? { state: "error", text: `Couldn't add relationships from ${failures.join("; ")}. Asking about ${found}'s filings again will retry.` }
+                        : { state: "done", text: `Added ${added} relationships from ${found}'s filings. You can now ask how ${found} is linked to other companies.` },
+                );
+            }
         });
     }
 
@@ -345,6 +390,7 @@ export function AgentChat() {
         scrollToBottom();
 
         let assistantText = "";
+        const searched = new Set<string>();
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -355,6 +401,8 @@ export function AgentChat() {
                     updateLast((m) => ({ ...m, content: assistantText }));
                     scrollToBottom();
                 } else if (event.type === "tool_start") {
+                    const company = searchedCompany(event.tool, event.args);
+                    if (company) searched.add(company);
                     updateLast((m) => ({
                         ...m,
                         toolCalls: [...(m.toolCalls || []), { tool: event.tool, args: event.args, status: "running" }],
@@ -433,6 +481,7 @@ export function AgentChat() {
                     ]);
                 }
             }
+            addRelationships(searched);
         } catch (e) {
             if (e instanceof DOMException && e.name === "AbortError") {
                 // User-initiated stop, not a real failure - keep whatever
@@ -488,6 +537,7 @@ export function AgentChat() {
         scrollToBottom();
 
         let assistantText = "";
+        const searched = new Set<string>();
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -511,6 +561,8 @@ export function AgentChat() {
                     }));
                     scrollToBottom();
                 } else if (event.type === "agent_tool_start") {
+                    const company = searchedCompany(event.tool, event.args);
+                    if (company) searched.add(company);
                     updateSubagent(event.agent_id, (a) => ({
                         ...a,
                         toolCalls: [...a.toolCalls, { tool: event.tool, args: event.args, status: "running" }],
@@ -562,6 +614,7 @@ export function AgentChat() {
                     updateLast((m) => ({ ...m, content: assistantText }));
                 }
             }
+            addRelationships(searched);
         } catch (e) {
             if (e instanceof DOMException && e.name === "AbortError") {
                 updateLast((m) => ({ ...m, content: m.content ? `${m.content}\n\n_(stopped)_` : "_(stopped)_" }));
@@ -1088,6 +1141,24 @@ export function AgentChat() {
                 )}
                 <div ref={bottomRef} />
             </div>
+
+            {graphProgress && (
+                <div role="status" className="flex items-start gap-1.5 py-1.5 text-xs text-muted-foreground">
+                    {graphProgress.state === "running" ? (
+                        <Loader2 className="h-3 w-3 mt-0.5 animate-spin shrink-0" />
+                    ) : graphProgress.state === "done" ? (
+                        <Check className="h-3 w-3 mt-0.5 text-green-600 shrink-0" />
+                    ) : (
+                        <X className="h-3 w-3 mt-0.5 text-destructive shrink-0" />
+                    )}
+                    <span className="flex-1">{graphProgress.text}</span>
+                    {graphProgress.state !== "running" && (
+                        <button onClick={() => setGraphProgress(null)} aria-label="Dismiss" className="hover:text-foreground">
+                            <X className="h-3 w-3" />
+                        </button>
+                    )}
+                </div>
+            )}
 
             <div className="flex items-center justify-between gap-2 pt-2 border-t">
                 <label htmlFor="reflect-toggle" className="text-xs text-muted-foreground">

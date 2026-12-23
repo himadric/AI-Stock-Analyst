@@ -10,6 +10,7 @@ because filings often withhold a name ("one direct customer") and the passage
 saying so is then the answer.
 
 Read-only: never ingests, extracts or writes, so a chat turn never waits on it.
+The write side is filing_graph_writer.py.
 """
 import json
 import re
@@ -40,6 +41,11 @@ class FilingGraphService:
         self.graph = graph_service
         self.filing_search = filing_search_service
         self.resolver = CompanyResolver(sec_service)
+
+    def ticker_for(self, company: str) -> str | None:
+        """The ticker for a ticker or a company name, or None if there is no exact match."""
+        company = company.strip()
+        return company.upper() if self.resolver.is_ticker(company) else self.resolver.ticker_for(company)
 
     def _semantic_matches(self, filers: list[str], query: str) -> list[dict]:
         """Best chunks for the query across the given filers' filings, best first. [] if Pinecone is unavailable."""
@@ -104,7 +110,7 @@ class FilingGraphService:
         types = [t for t in relationship_types or [] if t in RELATIONSHIP_TYPES] or list(RELATIONSHIP_TYPES)
         limit = max(1, min(limit, MAX_PASSAGES))
         company = company.strip()
-        ticker = company.upper() if self.resolver.is_ticker(company) else self.resolver.ticker_for(company)
+        ticker = self.ticker_for(company)
         key = name_key(company)
 
         edges = self.graph.get_filing_relationships(ticker, key, types)

@@ -6,8 +6,8 @@ import DashboardLayout from "@/components/layout/dashboard-layout";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { ArrowUpRight, FileText, Loader2, Sparkles, AlertTriangle, Plus, Check, UploadCloud } from "lucide-react";
-import { fetchCompanyInfo, fetchSECFilings, analyzeFiling, ingestFiling, fetchFilingStatus, fetchCompanyNews, analyzeNews, fetchFinancials, analyzeValuation, analyzeRisk, fetchPeerComparison, fetchHistoricalMetrics, fetchFutureLeaderScore, addToWatchlist } from "@/lib/api";
+import { ArrowUpRight, FileText, Loader2, Sparkles, AlertTriangle, Plus, Check, Share2, UploadCloud } from "lucide-react";
+import { fetchCompanyInfo, fetchSECFilings, analyzeFiling, ingestFiling, linkFiling, fetchFilingStatus, fetchCompanyNews, analyzeNews, fetchFinancials, analyzeValuation, analyzeRisk, fetchPeerComparison, fetchHistoricalMetrics, fetchFutureLeaderScore, addToWatchlist, type FilingRef, type FilingStatus } from "@/lib/api";
 import { FinancialCharts } from "@/components/dashboard/financial-charts";
 import { PeerComparison } from "@/components/dashboard/peer-comparison";
 import { FutureLeaderScore } from "@/components/dashboard/future-leader-score";
@@ -28,6 +28,46 @@ const METRIC_TOOLTIPS = {
     "Dividend Yield": "The percentage of the stock price returned to you in cash annually. It is a key metric for \"Income Investors\" seeking steady payments."
 };
 
+function FilingUploadButton({ status, stage, busy, onClick }: {
+    status?: FilingStatus;
+    stage?: "uploading" | "linking";
+    busy: boolean;
+    onClick: () => void;
+}) {
+    const needsLinking = status?.indexed && status.linked === false;
+    const done = status?.indexed && !needsLinking;
+
+    let icon = <UploadCloud className="h-4 w-4" />;
+    let label = "";
+    let tooltip = "Upload this filing for the chat agent: its text for search, then its company relationships";
+    if (stage) {
+        icon = <Loader2 className="h-4 w-4 animate-spin" />;
+        label = stage === "uploading" ? "Uploading" : "Adding relationships";
+        tooltip = stage === "uploading" ? "Making the filing searchable" : "Reading the filing for suppliers, customers, competitors and risks. A long 10-K can take a minute.";
+    } else if (needsLinking) {
+        icon = <Share2 className="h-4 w-4" />;
+        label = "Add relationships";
+        tooltip = "The chat agent can search this filing, but its company relationships aren't in the graph yet";
+    } else if (done) {
+        icon = <Check className="h-4 w-4" />;
+        tooltip = status.linked ? "The chat agent can search this filing and its company relationships" : "The chat agent can search this filing. The relationship graph is unavailable.";
+    }
+
+    return (
+        <TooltipProvider>
+            <Tooltip>
+                <TooltipTrigger asChild>
+                    <Button size="sm" className="gap-1.5" variant={done ? "secondary" : "outline"} onClick={onClick} disabled={busy || done} aria-label={label || (done ? "Filing uploaded" : "Upload filing")}>
+                        {icon}
+                        {label}
+                    </Button>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-64">{tooltip}</TooltipContent>
+            </Tooltip>
+        </TooltipProvider>
+    );
+}
+
 function DashboardContent() {
     const searchParams = useSearchParams();
     const ticker = searchParams.get("ticker") || "AAPL";
@@ -45,8 +85,11 @@ function DashboardContent() {
     const [analysisResult, setAnalysisResult] = useState<string | null>(null);
     const [addingWatchlist, setAddingWatchlist] = useState(false);
     const [added, setAdded] = useState(false);
-    const [ingestingLink, setIngestingLink] = useState<string | null>(null);
-    const [indexedAccessions, setIndexedAccessions] = useState<Set<string>>(new Set());
+    // The upload button works in two stages: index the filing for search, then
+    // add its company relationships to the graph. All keyed by accession number.
+    const [filingStep, setFilingStep] = useState<{ accession: string; stage: "uploading" | "linking" } | null>(null);
+    const [filingStatus, setFilingStatus] = useState<Record<string, FilingStatus>>({});
+    const [filingErrors, setFilingErrors] = useState<Record<string, string>>({});
 
     useEffect(() => {
         setAnalysisResult(null); 
@@ -69,14 +112,12 @@ function DashboardContent() {
             ]);
             setCompanyInfo(info);
             setFilings(secData);
-            setIndexedAccessions(new Set());
+            setFilingStatus({});
+            setFilingErrors({});
             if (Array.isArray(secData) && secData.length > 0) {
                 // Fire-and-forget: don't block the rest of the page on this.
                 fetchFilingStatus(ticker, secData.map((f) => f.accessionNumber))
-                    .then((status) => {
-                        const indexed = Object.entries(status).filter(([, v]) => v).map(([acc]) => acc);
-                        setIndexedAccessions(new Set(indexed));
-                    })
+                    .then(setFilingStatus)
                     .catch(() => {});
             }
             setNews(newsData);
@@ -105,17 +146,31 @@ function DashboardContent() {
         }
     }
 
-    async function handleIngestFiling(filing: { accessionNumber: string; form: string; filingDate: string; link: string }) {
-        setIngestingLink(filing.link);
+    // Runs whichever of the two stages this filing still needs. Each stage is
+    // recorded as it finishes, so a failure in the second one leaves the button
+    // offering only that one again.
+    async function handleUploadFiling(filing: FilingRef) {
+        const accession = filing.accessionNumber;
+        const known = filingStatus[accession];
+        // null means the server has no working graph, so there is nothing to add to.
+        const graphAvailable = known?.linked !== null;
+        setFilingErrors((prev) => ({ ...prev, [accession]: "" }));
         try {
-            await ingestFiling(ticker, filing);
-            // Optimistic update: mark it indexed now rather than re-fetching
-            // status, so the button goes straight to its permanent disabled state.
-            setIndexedAccessions((prev) => new Set(prev).add(filing.accessionNumber));
+            if (!known?.indexed) {
+                setFilingStep({ accession, stage: "uploading" });
+                await ingestFiling(ticker, filing);
+                setFilingStatus((prev) => ({ ...prev, [accession]: { indexed: true, linked: graphAvailable ? false : null } }));
+            }
+            if (graphAvailable) {
+                setFilingStep({ accession, stage: "linking" });
+                await linkFiling(ticker, filing);
+                setFilingStatus((prev) => ({ ...prev, [accession]: { indexed: true, linked: true } }));
+            }
         } catch (e) {
             console.error(e);
+            setFilingErrors((prev) => ({ ...prev, [accession]: e instanceof Error ? e.message : "Something went wrong" }));
         } finally {
-            setIngestingLink(null);
+            setFilingStep(null);
         }
     }
 
@@ -644,6 +699,11 @@ function DashboardContent() {
                                                 <div className="flex-1 space-y-1 min-w-0">
                                                     <p className="text-sm font-medium leading-none truncate">{filing.form} Report</p>
                                                     <p className="text-xs text-muted-foreground">{filing.filingDate}</p>
+                                                    {filingErrors[filing.accessionNumber] && (
+                                                        <p role="alert" className="text-xs text-destructive break-words">
+                                                            {filingErrors[filing.accessionNumber]}. Try again.
+                                                        </p>
+                                                    )}
                                                 </div>
                                                 <div className="flex gap-2">
                                                     <Button 
@@ -660,31 +720,12 @@ function DashboardContent() {
                                                     >
                                                         {analyzing === filing.link ? <Loader2 className="h-4 w-4 animate-spin"/> : <Sparkles className="h-4 w-4"/>}
                                                     </Button>
-                                                    <TooltipProvider>
-                                                        <Tooltip>
-                                                            <TooltipTrigger asChild>
-                                                                <Button
-                                                                    size="sm"
-                                                                    variant={indexedAccessions.has(filing.accessionNumber) ? "secondary" : "outline"}
-                                                                    onClick={() => handleIngestFiling(filing)}
-                                                                    disabled={ingestingLink !== null || indexedAccessions.has(filing.accessionNumber)}
-                                                                >
-                                                                    {ingestingLink === filing.link ? (
-                                                                        <Loader2 className="h-4 w-4 animate-spin" />
-                                                                    ) : indexedAccessions.has(filing.accessionNumber) ? (
-                                                                        <Check className="h-4 w-4" />
-                                                                    ) : (
-                                                                        <UploadCloud className="h-4 w-4" />
-                                                                    )}
-                                                                </Button>
-                                                            </TooltipTrigger>
-                                                            <TooltipContent>
-                                                                {indexedAccessions.has(filing.accessionNumber)
-                                                                    ? "Filing indexed for chat agent's RAG search"
-                                                                    : "Index this filing for chat agent's RAG search"}
-                                                            </TooltipContent>
-                                                        </Tooltip>
-                                                    </TooltipProvider>
+                                                    <FilingUploadButton
+                                                        status={filingStatus[filing.accessionNumber]}
+                                                        stage={filingStep?.accession === filing.accessionNumber ? filingStep?.stage : undefined}
+                                                        busy={filingStep !== null}
+                                                        onClick={() => handleUploadFiling(filing)}
+                                                    />
                                                 </div>
                                             </div>
                                         ))}

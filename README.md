@@ -290,7 +290,7 @@ Fill in **`api/.env`** (backend):
 | `FMP_API_KEY` | Your Financial Modeling Prep key (optional) |
 | `YOUTUBE_API_KEY` | Your YouTube Data API key (optional) |
 | `FRED_API_KEY` | Your FRED API key (optional — powers live GDP/unemployment/CPI/Fed-rate data on the Macro page; a hardcoded 2024 snapshot is used without it) |
-| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Your Neo4j AuraDB connection details (optional — power the chat agent's `get_ticker_relationships` and `search_filing_relationships` tools; the graph is filled by `python api/scripts/sync_ontology_graph.py` and, from SEC filings, `python api/scripts/sync_filing_graph.py`) |
+| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Your Neo4j AuraDB connection details (optional — power the chat agent's `get_ticker_relationships` and `search_filing_relationships` tools; the graph is filled by `python api/scripts/sync_ontology_graph.py` and, from SEC filings, the upload button, the chat, or `python api/scripts/sync_filing_graph.py`) |
 | `AUTH_SECRET` | **The same value as in `.env.local`.** The backend uses it to check that each request comes from a signed-in user |
 | `ALLOWED_USER_EMAIL` | The same email as in `.env.local` |
 

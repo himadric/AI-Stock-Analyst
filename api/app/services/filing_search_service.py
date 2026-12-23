@@ -80,24 +80,48 @@ class FilingSearchService:
         ]
 
         try:
-            for batch in self._batches(records):
+            # Last chunk first: get_indexed_status() looks for chunk 0, so an
+            # upload that fails partway must not have stored it yet.
+            for batch in self._batches(records[::-1]):
                 self.index.upsert_records(records=batch, namespace=ticker)
         except Exception as e:
             return {"status": "error", "message": f"Pinecone upsert failed: {e}"}
 
         return {"status": "ingested", "ticker": ticker, "accessionNumber": accession, "chunks": len(records)}
 
-    def ingest_ticker_filings(self, ticker: str, max_filings: int = 2) -> dict:
+    def latest_reports(self, ticker: str) -> list[dict]:
+        """
+        The latest annual and the latest interim report: 10-K and 10-Q, or 20-F
+        and 6-K for a foreign company. The newest two filings of any kind are
+        often both 10-Qs, which leaves out the 10-K's business and risk sections.
+        """
+        for forms in (("10-K", "10-Q"), ("20-F", "6-K")):
+            # One call per form: get_filings returns only the newest few, and a
+            # company can file many 6-Ks after its 20-F.
+            found = [self.sec_service.get_filings(ticker, form_types=[form]) for form in forms]
+            latest = [filings[0] for filings in found if isinstance(filings, list) and filings]
+            if latest:
+                return latest
+        return []
+
+    def ingest_ticker_filings(self, ticker: str, max_filings: int | None = None) -> dict:
         """
         Lazy-path fallback used by search_filings() when a ticker's namespace
-        is empty - ingests the most recent `max_filings` filings. Kept as its
-        own function (not inlined into search_filings) so it can also be
-        called directly, e.g. to pre-populate a watchlist ahead of time.
+        is empty - ingests latest_reports(), or the most recent `max_filings`
+        filings if given. Kept as its own function (not inlined into
+        search_filings) so it can also be called directly, e.g. to pre-populate
+        a watchlist ahead of time.
         """
-        filings = self.sec_service.get_filings(ticker)
-        if isinstance(filings, dict) and "error" in filings:
-            return {"status": "error", "message": filings["error"]}
-        results = [self.ingest_filing(ticker, f) for f in filings[:max_filings]]
+        if max_filings is None:
+            filings = self.latest_reports(ticker)
+            if not filings:
+                return {"status": "error", "message": "No recent filings found"}
+        else:
+            filings = self.sec_service.get_filings(ticker)
+            if isinstance(filings, dict) and "error" in filings:
+                return {"status": "error", "message": filings["error"]}
+            filings = filings[:max_filings]
+        results = [self.ingest_filing(ticker, f) for f in filings]
         return {"ingested": results}
 
     def _has_data(self, ticker: str) -> bool:

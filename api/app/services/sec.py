@@ -2,7 +2,16 @@ import os
 import requests
 import pandas as pd
 from datetime import datetime
+from urllib.parse import urlparse
 from bs4 import BeautifulSoup
+
+_SEC_HOSTS = {"sec.gov", "www.sec.gov", "data.sec.gov"}
+
+
+def is_sec_url(url: str) -> bool:
+    """A real allow-list for URLs this server is asked to fetch as filings."""
+    return urlparse(url).netloc.lower() in _SEC_HOSTS
+
 
 class SECService:
     def __init__(self):

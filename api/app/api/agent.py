@@ -4,13 +4,14 @@ from typing import Any, List, Literal, Union
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.agent.loop import run_agent_turn
 from app.agent.multi_agent import run_multi_agent_analysis
 from app.agent.injection_lab import run_injection_demo
-from app.agent.tools import filing_search_service
+from app.agent.tools import filing_graph_service, filing_graph_writer, filing_search_service
 from app.services.chat_session_service import chat_session_service
+from app.services.sec import is_sec_url
 
 router = APIRouter()
 
@@ -49,12 +50,24 @@ class InjectionDemoRequest(BaseModel):
     defenses_on: bool
 
 
-class IngestFilingRequest(BaseModel):
+class FilingRequest(BaseModel):
     ticker: str
     accessionNumber: str
     form: str
     filingDate: str
     link: str
+
+    @field_validator("ticker")
+    @classmethod
+    def _uppercase(cls, value: str) -> str:
+        return value.upper()  # the Pinecone namespace and the graph key
+
+    @field_validator("link")
+    @classmethod
+    def _only_sec(cls, value: str) -> str:
+        if not is_sec_url(value):
+            raise ValueError("link must be a sec.gov URL")
+        return value
 
 
 def _new_accumulator() -> dict:
@@ -288,14 +301,45 @@ def injection_demo(request: InjectionDemoRequest):
 # as the lazy fallback inside the search_filings tool when a ticker's
 # namespace is empty - see FilingSearchService's module docstring.
 @router.post("/ingest_filing")
-def ingest_filing(request: IngestFilingRequest):
-    return filing_search_service.ingest_filing(request.ticker, request.model_dump())
+def ingest_filing(request: FilingRequest):
+    result = filing_search_service.ingest_filing(request.ticker, request.model_dump())
+    if result["status"] == "error":
+        raise HTTPException(status_code=502, detail=result["message"])
+    return result
 
 
-# Sync: one Pinecone fetch() call, but still a blocking network call.
+# Sync: Claude reads the whole filing, usually well under a minute, then Neo4j
+# is written. The second stage of the upload button, and called by the chat
+# widget after an answer. A separate request per filing, so neither an upload
+# nor an answer waits on it and each stays inside the serverless time limit.
+@router.post("/link_filing")
+def link_filing(request: FilingRequest):
+    result = filing_graph_writer.link_filing(request.ticker, request.model_dump())
+    if result["status"] == "error":
+        raise HTTPException(status_code=502, detail=result["message"])
+    return {"status": result["status"], "relationships": len(result.get("relationships", []))}
+
+
+# Sync: reads Neo4j, SEC and Pinecone. Tells the chat widget which filings to
+# send to /link_filing for a company it has just searched. `company` is what the
+# model passed to the search tool: a ticker or a name.
+@router.get("/unlinked_filings")
+def unlinked_filings(company: str):
+    ticker = filing_graph_service.ticker_for(company)
+    return {"ticker": ticker, "filings": filing_graph_writer.unlinked_filings(ticker) if ticker else []}
+
+
+# Sync: one Pinecone fetch() and one Neo4j read, both blocking network calls.
 # Called by the Overview page right after it loads the filings list, so the
-# upload button can render as already-done instead of re-offering it.
+# upload button offers only what is missing. "linked" is null when the graph
+# is unavailable, which must not look like a filing that still needs linking.
 @router.get("/filing_status")
 def filing_status(ticker: str, accessionNumbers: str = Query(..., description="Comma-separated accession numbers")):
     accession_list = [a for a in accessionNumbers.split(",") if a]
-    return filing_search_service.get_indexed_status(ticker, accession_list)
+    ticker = ticker.upper()
+    indexed = filing_search_service.get_indexed_status(ticker, accession_list)
+    linked = filing_graph_writer.linked_accessions(ticker)
+    return {
+        acc: {"indexed": indexed[acc], "linked": None if linked is None else acc in linked}
+        for acc in accession_list
+    }
