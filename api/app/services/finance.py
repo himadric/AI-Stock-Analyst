@@ -1682,7 +1682,7 @@ class FinanceService:
         }
 
 
-    def get_future_leader_score(self, ticker: str):
+    def get_future_leader_score(self, ticker: str, stock: yf.Ticker | None = None):
         """
         Calculates the 'Future Leader' score (0-10) based on 5 weighted factors:
         1. Growth Efficiency (Rule of 40) - 3.0 pts
@@ -1690,9 +1690,11 @@ class FinanceService:
         3. Scalability (Operating Leverage) - 2.0 pts
         4. Market Value (PEG Ratio) - 1.5 pts
         5. Management (ROIC) - 1.0 pts
+
+        Pass `stock` to reuse what a yf.Ticker has already downloaded.
         """
         try:
-            stock = yf.Ticker(ticker)
+            stock = stock or yf.Ticker(ticker)
             info = stock.info
             financials = stock.financials
             

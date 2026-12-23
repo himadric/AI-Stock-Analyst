@@ -8,7 +8,10 @@ from datetime import datetime
 # Add api directory to path so we can import app
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+import yfinance as yf
+
 from app.services.finance import FinanceService
+from app.services.screener_service import ScreenerService, build_row
 from app.db import db
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "../app/data")
@@ -34,6 +37,7 @@ def generate_leaderboard():
 
     mongo_db = db.get_db()
     collection = mongo_db["leaderboard"]
+    screener_rows = {}  # by ticker: a few are listed in two indices
 
     for category, tickers in indices.items():
         doc_id = cat_map.get(category)
@@ -55,7 +59,11 @@ def generate_leaderboard():
                 # Progress indicator
                 print(f"  [{i+1}/{total}] Scoring {ticker}...", end="", flush=True)
                 
-                score_data = service.get_future_leader_score(ticker)
+                stock = yf.Ticker(ticker)  # shared, so the screener row costs no extra requests
+                score_data = service.get_future_leader_score(ticker, stock)
+                row = build_row(ticker, category, stock.info, score_data, service._get_peg_ratio(stock.info))
+                if row:
+                    screener_rows[ticker] = row
                 
                 if score_data:
                     score = score_data['total_score']
@@ -106,6 +114,14 @@ def generate_leaderboard():
             print(f"Saved. Modified: {result.modified_count}, Upserted: {result.upserted_id}")
         except Exception as e:
             print(f"Error saving to MongoDB: {e}")
+
+    # A run where Yahoo mostly failed must not replace a good snapshot.
+    expected = sum(len(tickers) for tickers in indices.values())
+    if len(screener_rows) < expected / 2:
+        print(f"Screener: only {len(screener_rows)}/{expected} stocks returned data. Keeping the previous snapshot.")
+    else:
+        ScreenerService().save_snapshot(list(screener_rows.values()))
+        print(f"Screener: saved {len(screener_rows)} stocks.")
 
     print("\nLeaderboard generation complete.")
 
