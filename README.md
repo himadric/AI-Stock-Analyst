@@ -106,7 +106,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it's built and [CLAUDE.
 
 ### Per-stock research
 
-- **Overview** — company profile and key metrics (with plain-English tooltips), a financial performance chart, the Future Leader score, recent SEC filings (open, AI-summarize, or index for the chat assistant's search), recent news with AI sentiment, peer comparison, and AI valuation/risk red-flag analysis. Add the ticker to your watchlist from here.
+- **Overview** — company profile and key metrics (with plain-English tooltips), a financial performance chart, the Future Leader score, recent SEC filings (open, AI-summarize, or upload for the chat assistant's search and relationship graph), recent news with AI sentiment, peer comparison, and AI valuation/risk red-flag analysis. Add the ticker to your watchlist from here.
 - **Financials** — quarterly income statement, balance sheet, cash flow, and derived ratios.
 - **Chart** — price history with period/interval controls, SMA overlays, ticker comparisons, and an AI read on trend/support/resistance. The AI actually looks at the rendered chart image — indicators and comparisons included — not just a table of the underlying numbers.
 - **Simulation** — a Monte Carlo DCF valuation: thousands of simulated paths from historical growth/margin volatility, with adjustable WACC, a growth override, and a bear-case toggle.
@@ -123,6 +123,7 @@ A chat bubble in the bottom-right corner of every page, backed by a tool-calling
 
 - Pulling any of the data above — fundamentals, financials, ownership, forecasts, peer comparisons, the Future Leader score, brand sentiment, and the DCF simulation — for any ticker, on request.
 - **Semantic search across a ticker's SEC filings** (RAG, via Pinecone) — "find mentions of margin pressure across everything ONON has filed" — not just reading one filing you point it at. Filings index automatically the first time they're needed, or you can index one ahead of time with the upload button on the Overview page. Answers built from a filing search come with real, verifiable citations — a "Sources" list under the answer, each one a link to the exact filing the claim came from, not just the model's own say-so.
+- **Company relationships from SEC filings** (GraphRAG, via Neo4j and Pinecone) — "who supplies Nvidia, and which customers does it depend on?" Answers cite the filing passages behind each link, and a small graph of the links appears in the chat. See [how the filing graph works](#how-the-filing-graph-works).
 - **Smart-money convergence** — scans Congress trades, Vanguard's and Munro Partners' latest 13F filings, and sector performance together, and flags tickers where multiple independent sources agree on the same direction.
 - **A full investment verdict** — one request bundles fundamentals, the earnings trend, analyst ratings, the Future Leader score, smart-money activity, and sentiment into a single Buy/Hold/Sell judgment with reasoning (the DCF simulation stays a separate, explicit request, since it's much slower).
 - **Web search** — for anything the data above doesn't cover (breaking news, current macro/Fed questions), it can search the web and read full pages, via a free [DuckDuckGo MCP server](https://github.com/nickclyde/duckduckgo-mcp-server) it runs as its own process over the Model Context Protocol. These tools aren't hand-wired into the app — the agent asks the MCP server what it currently exposes and picks from whatever comes back, so its web capabilities grow automatically if the server's own tools change. In practice it chains them on its own (search, then fetch a full page when a snippet isn't enough), and moves on gracefully if one source fails. These results come with real citations too — tested live on a Fed rate question where sources actually disagreed, and the agent flagged the conflict and cited exactly which source backed which figure.
@@ -134,6 +135,33 @@ A chat bubble in the bottom-right corner of every page, backed by a tool-calling
 - **Prompt Injection Lab** (`/injection-lab`) — a standalone page that demonstrates and tests indirect prompt injection: a synthetic, adversarial tool result (a poisoned filing excerpt or web page) is spliced into a fresh conversation and run against the real model, once undefended and once with the defense this app actually ships (an untrusted-content rule and delimiter, permanently part of the real chat agent's system prompt too, not just this demo). Built and tested across 36 trials and 8 payload strategies — Claude already resists this class of injection reliably even without the extra rule, so the lab's real value is verifying that directly rather than assuming it, and showing the defense as an added layer of certainty on top of behavior this app doesn't itself control.
 - **Groundedness judge** — a second, independent, cheaper model (Haiku) automatically fact-checks every answer that used a tool, comparing its claims against the actual data it was given and scoring it 0-100% grounded, with any specific unsupported claim called out by name. Runs on every answer, in both the regular chat and the multi-agent coordinator's synthesis — not a demo you have to trigger. A real run already caught something genuinely useful: an 88%-grounded coordinator synthesis with a PEG ratio rounded slightly off from the source data — not a fabrication, but exactly the kind of small drift easy to miss by eye.
 - **Reflection (self-critique)** — a different technique from the groundedness judge above: instead of a second, cheaper model checking the answer, the *same* model reviews its own draft and rewrites it if it finds a real gap — something a cheaper judge isn't capable of doing, only flagging. Opt-in (a "Reflect before finalizing" toggle in the chat widget, off by default, since it roughly doubles the cost of a turn) rather than automatic. When it revises, the original draft stays visible with the improved version shown clearly alongside it, not silently swapped in — and the groundedness judge then checks the revised version, since that's the one you actually see.
+
+#### How the filing graph works
+
+Semantic search finds passages that sound like your question, but it doesn't know which companies are connected. So each filing goes to two places: its text to Pinecone, and the relationships it states (suppliers and customers, competitors, partners, and risks) to Neo4j. A relationship question uses both.
+
+```mermaid
+flowchart LR
+  B[Upload button] --> P[(Pinecone: filing text)]
+  C[Chat question about a company's filings] --> P
+  P --> H[Claude Haiku reads the filing]
+  H --> K[Checks: quote is in the filing, company is named in it]
+  K --> N[(Neo4j: relationships)]
+  P --> A[Cited answer]
+  N --> A
+```
+
+Filings get in three ways:
+
+- **Upload button** — next to each filing under "Recent SEC Filings" on the Overview page. It uploads the text, then adds the relationships. A filing that is searchable but not in the graph yet shows **Add relationships** instead.
+- **Chat** — if none of a company's filings are uploaded yet, a question that searches them uploads the latest 10-K and 10-Q (20-F and 6-K for foreign companies). Relationships are added after the answer, so they help from the next question on. Keep the page open until the status line in the chat says it's done.
+- **Sync Filing Graph** — an optional GitHub Action, started by hand, for loading several companies at once. It reads each company's latest 10-K and every 10-Q filed since. See [Load the market data](#4-load-the-market-data).
+
+Good to know:
+
+- **Cost.** Claude Haiku reads each filing's full text once, billed to your Anthropic key. Filings already in the graph are skipped.
+- **Time.** A long 10-K can take a minute. Each filing is a separate request, because Vercel stops a request after 300 seconds by default. A filing is saved whole or not at all, so if one fails you can just try again.
+- **Coverage.** Only filings that have been added are covered, and each one gives only that company's side. If a filing doesn't name a customer ("one direct customer"), the graph doesn't guess who it is.
 
 ### Market-wide views
 
@@ -343,6 +371,16 @@ To keep this data up to date automatically, use the scheduled GitHub Actions in 
 2. Under **Settings → Secrets and variables → Actions**, add the repository secrets `MONGO_URI`, `FMP_API_KEY` and `SEC_USER_AGENT`.
 
 The workflows in `.github/workflows/` then refresh the heatmap every weekday, the House, Senate, government-contract and ranking data daily or twice daily, and the Vanguard tracker weekly. Each one can also be started by hand from the **Actions** tab. The Munro Partners tracker has no workflow, so run its script by hand.
+
+#### Optional: load SEC filings into the graph in bulk
+
+The upload button and the chat fill the [filing graph](#how-the-filing-graph-works) as you use the app, so you only need this to load several companies at once.
+
+1. Create the Pinecone index once, if you haven't: `python api/utils/create_pinecone_index.py`.
+2. In your fork, add the repository secrets `ANTHROPIC_API_KEY`, `PINECONE_API_KEY`, `SEC_USER_AGENT`, `NEO4J_URI`, `NEO4J_USERNAME` and `NEO4J_PASSWORD`.
+3. Open **Actions → Sync Filing Graph → Run workflow** and enter tickers separated by spaces. **Dry run is on by default**: it prints the relationships it finds and stores nothing, but still uses your Anthropic key. Turn it off to store them.
+
+To read stored filings again, run `python scripts/sync_filing_graph.py NVDA --force` from `api/`.
 
 #### Optional: automated PR review
 
