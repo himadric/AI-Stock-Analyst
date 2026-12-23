@@ -298,6 +298,59 @@ export async function fetchRankings(category: string = "Small Cap", page: number
     return res.json();
 }
 
+// Screener. The fields match FIELDS in api/app/services/screener_service.py.
+export type ScreenerField =
+    | "score" | "price" | "market_cap" | "revenue_growth" | "profit_margin" | "pe" | "forward_pe" | "peg"
+    | "dividend_yield" | "debt_to_equity" | "roic" | "roe" | "rnd_intensity" | "below_high";
+
+export interface ScreenerCriteria {
+    filters: { field: ScreenerField; op: "min" | "max"; value: number }[];
+    sizes: string[];
+    sectors: string[];
+    industry: string;
+    sort_by: ScreenerField;
+    sort_order: "desc" | "asc";
+}
+
+export type ScreenerStock = {
+    ticker: string;
+    name: string;
+    size: string;
+    sector: string | null;
+    industry: string | null;
+} & Record<ScreenerField, number | null>;
+
+export interface ScreenerResult {
+    results: ScreenerStock[];
+    total: number;
+    missing_data: number;  // left out because a figure a filter needs isn't available
+    universe: number;      // 0 until the Rankings job has saved a snapshot
+    updated_at: string | null;
+}
+
+export async function parseScreenerSearch(query: string): Promise<ScreenerCriteria & { unsupported: string[] }> {
+    const res = await apiFetch(`/screener/parse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query }),
+    });
+    if (!res.ok) {
+        const detail = (await res.json().catch(() => null))?.detail;
+        throw new Error(typeof detail === "string" ? detail : "Could not read that search.");
+    }
+    return res.json();
+}
+
+export async function runScreener(criteria: ScreenerCriteria): Promise<ScreenerResult> {
+    const res = await apiFetch(`/screener/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(criteria),
+    });
+    if (!res.ok) throw new Error("Failed to run the screener");
+    return res.json();
+}
+
 export async function fetchGovtRankings() {
     const res = await apiFetch(`/finance/govt/rankings`);
     if (!res.ok) throw new Error("Failed to fetch govt rankings");

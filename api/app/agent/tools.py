@@ -31,6 +31,7 @@ from app.services.congress_service import CongressService
 from app.services.simulation import SimulationService
 from app.services.filing_search_service import FilingSearchService
 from app.services.smart_money_service import SmartMoneyService
+from app.services.screener_service import CRITERIA_PROPERTIES, ScreenerService
 from app.services.graph_service import GraphService
 from app.services.filing_graph_service import FilingGraphService
 from app.services.filing_graph_writer import FilingGraphWriter
@@ -47,6 +48,7 @@ congress_service = CongressService()
 simulation_service = SimulationService()
 filing_search_service = FilingSearchService()
 smart_money_service = SmartMoneyService()
+screener_service = ScreenerService()
 graph_service = GraphService()
 filing_graph_service = FilingGraphService(graph_service, filing_search_service, sec_service)
 filing_graph_writer = FilingGraphWriter(
@@ -120,6 +122,17 @@ def _get_future_leader_score(ticker: str):
 
 def _get_rankings(category: str = "Small Cap", limit: int = 10):
     return finance_service.get_rankings(category, page=1, limit=min(limit, 25))
+
+
+def _screen_stocks(limit: int = 10, **criteria):
+    result = screener_service.run(criteria, limit=max(1, min(limit, 20)))
+    # Only the figures the question is about, so 20 stocks fit in one tool result.
+    shown = {"score", "price", "market_cap", criteria.get("sort_by"), *(f["field"] for f in criteria.get("filters") or [])}
+    keep = {"ticker", "name", "size", "sector", *shown}
+    result["results"] = [{k: v for k, v in s.items() if k in keep} for s in result["results"]]
+    if not result["universe"]:
+        result["note"] = "The screener has no data yet. It fills when the Update Leaderboard job next runs."
+    return result
 
 
 def _get_company_news(ticker: str):
@@ -273,6 +286,7 @@ TOOL_DISPATCH = {
     "get_peer_comparison": _get_peer_comparison,
     "get_future_leader_score": _get_future_leader_score,
     "get_rankings": _get_rankings,
+    "screen_stocks": _screen_stocks,
     "get_company_news": _get_company_news,
     "get_brand_sentiment": _get_brand_sentiment,
     "get_vanguard_trades": _get_vanguard_trades,
@@ -379,6 +393,18 @@ TOOLS = [
                 "category": {"type": "string", "enum": ["Small Cap", "Mid Cap", "Large Cap"], "default": "Small Cap"},
                 "limit": {"type": "integer", "default": 10},
             },
+        },
+    },
+    {
+        "name": "screen_stocks",
+        "description": "Find stocks that meet criteria (growth, valuation, dividend, sector, size and so on) across the "
+                       "S&P 1500. Use this when the user wants a list of stocks matching conditions, not data on a stock "
+                       "they named. Figures are refreshed every 12 hours; percentages are in percent and market_cap in "
+                       "billions of dollars. missing_data counts stocks left out because a figure a filter needs isn't "
+                       "available. If the user asks for something no field covers, say so instead of substituting one.",
+        "input_schema": {
+            "type": "object",
+            "properties": {**CRITERIA_PROPERTIES, "limit": {"type": "integer", "default": 10, "description": "At most 20"}},
         },
     },
     {

@@ -166,6 +166,7 @@ Good to know:
 ### Market-wide views
 
 - **Finder** — a sector map or a 3×3 growth/value style box of curated tickers with live quotes.
+- **Screener** — describe the stocks you want in plain English ("mid caps growing over 20% with a low PEG"). AI turns that into filters you can check and change, and the app runs them over the S&P 500, 400 and 600. The AI only picks the filters; every figure comes from data saved by the Rankings job every 12 hours. The chat assistant can run the same search.
 - **Market Heatmap** — an S&P 500 treemap colored by 1-, 3-, and 6-month relative strength.
 - **Macro** — major indices, rates, currencies, commodities, and economic indicators, plus sector performance and an AI read on overall market conditions.
 
@@ -210,7 +211,7 @@ The app uses these services. All of them have a free tier.
 |---|---|---|---|
 | [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) | Stores the watchlist, rankings, trackers and heatmap data | Yes | `MONGO_URI` |
 | [Google AI Studio](https://aistudio.google.com/apikey) | Gemini API key for all AI analysis features | Yes | `GEMINI_API_KEY` |
-| [Anthropic Console](https://console.anthropic.com/) | Claude API key for the Stock Analyst Assistant chat widget | For the chat widget; the rest of the app works without it | `ANTHROPIC_API_KEY` |
+| [Anthropic Console](https://console.anthropic.com/) | Claude API key for the Stock Analyst Assistant chat widget | For the chat widget and the Screener's plain-English search; the rest of the app works without it | `ANTHROPIC_API_KEY` |
 | [Pinecone](https://app.pinecone.io/) | Vector index powering the chat agent's `search_filings` and `search_filing_relationships` tools — semantic search across a ticker's SEC filings | No — only those tools and the SEC Filings upload button need it; the rest of the app works without it | `PINECONE_API_KEY` |
 | [Google Cloud Console](https://console.cloud.google.com/) | OAuth client for signing in with Google | Yes | `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET` |
 | [Financial Modeling Prep](https://site.financialmodelingprep.com/developer/docs) | US House and Senate trades | For the House, Senate and Congress trackers | `FMP_API_KEY` |
@@ -362,7 +363,7 @@ python api/scripts/update_munro_data.py         # Institutional Trackers: Munro 
 python api/scripts/update_house_data.py         # US House Tracker (needs FMP_API_KEY)
 python api/scripts/update_senate_data.py        # US Senate Tracker (needs FMP_API_KEY)
 python api/utils/generate_govt_contracts.py     # Govt Spending Tracker
-python api/utils/generate_leaderboard.py        # Rankings (scores ~1,500 stocks; can take an hour or more)
+python api/utils/generate_leaderboard.py        # Rankings and Screener (scores ~1,500 stocks; can take an hour or more)
 ```
 
 To keep this data up to date automatically, use the scheduled GitHub Actions in your fork:
